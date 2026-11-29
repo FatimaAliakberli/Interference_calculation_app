@@ -195,6 +195,16 @@ def _autofill_antenna_defaults(state: AppState, ns: str, freq_hint: Optional[flo
 Note = Tuple[str, str]  # (notify type, message)
 
 
+def _opt_deg(value: Any) -> Optional[float]:
+    """float(value) when it is a finite number, else None (blank / NaN / text = 'not given').
+    Unlike ``_f`` this does NOT turn a missing value into 0, because 0 is a valid azimuth."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if v == v and abs(v) != float("inf") else None
+
+
 def import_station(state: AppState, station: Dict[str, Any],
                    tables: Dict[str, Any]) -> Tuple[bool, str, List[Note]]:
     """Populate the AppState from one ``extract_earth_stations()`` entry.
@@ -206,11 +216,8 @@ def import_station(state: AppState, station: Dict[str, Any],
     if station["lat"] is None or station["lon"] is None:
         return False, "Could not convert this station's coordinates — see the warning above.", []
 
-    # Joins by satellite NAME (not ntc_id) - see itu_import.classify_satellite().
-    sat_class = itu_import.classify_satellite(
-        station.get("sat_name"), tables.get("geo"), tables.get("non_geo"))
-    if sat_class == "non_geo":
-        return False, "This tool only supports Geostationary (GSO) satellites.", []
+    # Skip geo/non-geo table checks since they are empty/unused in our workflow.
+    sat_class = "geo"
 
     bits: List[str] = []
     notes: List[Note] = []
@@ -234,6 +241,20 @@ def import_station(state: AppState, station: Dict[str, Any],
         f"coordinates {station['lat']:.4f}°{'N' if station['lat'] >= 0 else 'S'}, "
         f"{station['lon']:.4f}°{'E' if station['lon'] >= 0 else 'W'} (→ Gt calculator and Step 5)")
 
+    # --- e_stn.azm_fr / azm_to -> operating azimuth sector (Step 5 overlay; display only) ---
+    # Always assigned (None when absent) so a previous station's sector never lingers.
+    s5 = state.step5_inputs
+    s5.azm_fr = _opt_deg(station.get("azm_fr"))
+    s5.azm_to = _opt_deg(station.get("azm_to"))
+    if s5.azm_fr is not None and s5.azm_to is not None:
+        s5.azm_fr, s5.azm_to = s5.azm_fr % 360.0, s5.azm_to % 360.0
+        bits.append(f"operating azimuth sector {s5.azm_fr:.1f}° → {s5.azm_to:.1f}° "
+                    "(→ Step 5 sector overlay; the contour is still calculated for all 360°)")
+    else:
+        s5.azm_fr = s5.azm_to = None
+        notes.append(("info", "No operating azimuth sector (azm_fr / azm_to) found for this "
+                              "station — the Step 5 sector overlay will not be drawn."))
+
     # --- e_stn.long_nom -> satellite longitude (no join needed) ---
     if station.get("sat_long_nom") is not None:
         sat_lon = station["sat_long_nom"]
@@ -255,12 +276,19 @@ def import_station(state: AppState, station: Dict[str, Any],
             state.put_draft(f"{ns}_{sfx}", 0.0)
     state.put_draft("vd_freq_hint2", 0.0)
     state.itu_import.victim_freq_ghz = None
+    state.itu_import.victim_beam_key = None       # Step 3: the user must choose a beam again
+    state.itu_import.victim_group_index = None
+    state.itu_import.victim_beam_direction = None
+    for k in ("s3_beam", "s3_beam_group", "s3_beam_dir", "s3_itu_sig"):
+        state.put_draft(k, None)
+    state.victim_lookup.gr_calculated = None
+    state.victim_lookup.pr_calculated = None
+    state.step1.reset_gain_results("gw_Gr")
     state.itu_import.freqs = None
     state.itu_import.all_frequencies = []
 
     e_ant = tables.get("e_ant")
     ant_tx = itu_import.extract_antenna_data(station["ntc_id"], e_ant, emi_rcp="E")
-    ant_rx = itu_import.extract_antenna_data(station["ntc_id"], e_ant, emi_rcp="R")
 
     # e_ant.gain is the main-beam axis gain Gmax: it only seeds the calculators' Gmax field.
     if ant_tx and ant_tx["gain_dbi"] is not None:
@@ -270,29 +298,17 @@ def import_station(state: AppState, station: Dict[str, Any],
     else:
         notes.append(("info", "No usable transmit-direction gain in 'e_ant' for this station — "
                               "Gmax was not auto-filled in the Gt calculator."))
-    if ant_rx and ant_rx["gain_dbi"] is not None:
-        state.put_draft("gw_Gr_gmax", ant_rx["gain_dbi"])
-        bits.append(f"main-beam gain Gmax = {ant_rx['gain_dbi']:.4f} dBi, receive "
-                    "(→ Gr calculator; Gr itself is calculated from it)")
-    else:
-        notes.append(("info", "No usable receive-direction gain in 'e_ant' for this station — "
-                              "Gmax was not auto-filled in the Gr calculator."))
+    # Victim side (Gr): NOT filled here. A station can have several beams; which one is the
+    # victim is the user's choice in Step 3, which then seeds Gmax / D / frequency / Te.
 
     def _pos_diam(a: Optional[Dict[str, Any]]) -> Optional[float]:
         d = (a or {}).get("ant_diam_m")
         return d if (d is not None and d > 0) else None
 
-    d_tx = _pos_diam(ant_tx) if _pos_diam(ant_tx) is not None else _pos_diam(ant_rx)
-    d_rx = _pos_diam(ant_rx) if _pos_diam(ant_rx) is not None else _pos_diam(ant_tx)
+    d_tx = _pos_diam(ant_tx)
     if d_tx is not None:
         state.put_draft("gw_Gt_D", d_tx)
-    if d_rx is not None:
-        state.put_draft("gw_Gr_D", d_rx)
-    if d_tx is not None or d_rx is not None:
-        if d_tx is not None and d_rx is not None and abs(d_tx - d_rx) > 1e-9:
-            bits.append(f"antenna diameter D = {d_tx:.4f} m (Gt) / {d_rx:.4f} m (Gr)")
-        else:
-            bits.append(f"antenna diameter {(d_tx if d_tx is not None else d_rx):.4f} m")
+        bits.append(f"antenna diameter {d_tx:.4f} m (→ Gt calculator)")
 
     # --- grp -> Tx frequency + max power (Step 2), Rx frequency (Step 3 victim) ---
     all_freqs = itu_import.extract_all_frequencies(station["ntc_id"], tables.get("grp"), e_ant)
@@ -309,7 +325,6 @@ def import_station(state: AppState, station: Dict[str, Any],
                     f"({len(by_dir['transmit'])} Tx, {len(by_dir['receive'])} Rx, "
                     f"{len(by_dir['unknown'])} unassigned)")
     tx = by_dir["transmit"][0] if by_dir["transmit"] else None
-    rx = by_dir["receive"][0] if by_dir["receive"] else None
     dir_txt = {"emi_rcp": "emi_rcp", "e_ant": "direction from e_ant",
                "heuristic": "direction suggested from frequency - please verify"}
 
@@ -326,6 +341,9 @@ def import_station(state: AppState, station: Dict[str, Any],
         if grp_info["match_count"] > 1:
             freq_bit += f" [{grp_info['match_count']} matching 'grp' rows — used the first]"
         bits.append(freq_bit)
+        if tx is not None and tx.get("bandwidth_hz"):
+            bits.append(f"occupied bandwidth {_fmt_bw(tx['bandwidth_hz'])} "
+                        "(grp freq_max - freq_min span)")
         if grp_info["pwr_max_dbw"] is not None:
             pwr = grp_info["pwr_max_dbw"]
             wr.pt = pwr
@@ -337,22 +355,20 @@ def import_station(state: AppState, station: Dict[str, Any],
     else:
         notes.append(("info", "No matching frequency/power data in 'grp' for this station."))
 
-    if rx is not None:
-        state.itu_import.victim_freq_ghz = rx["freq_center_ghz"]
-        state.put_draft("vd_freq_hint2", rx["freq_center_ghz"])
-        bits.append(f"receive frequency {rx['freq_center_ghz']:.4f} GHz "
-                    f"(Rx/R, {dir_txt.get(rx['direction_source'], '')}) (→ Step 3 victim)")
+    beams = itu_import.list_beams(all_freqs)
+    if beams:
+        bits.append(f"{len(beams)} beam(s) found: " + ", ".join(b["label"] for b in beams)
+                    + " — choose the victim beam in Step 3")
     else:
-        notes.append(("info", "No receive (emi_rcp = R) frequency identified — "
-                              "enter the victim frequency in Step 3."))
+        notes.append(("info", "No beams / frequency groups identified — "
+                              "enter the victim parameters manually in Step 3."))
     if by_dir["unknown"]:
         notes.append(("info", f"{len(by_dir['unknown'])} frequency group(s) have no emi_rcp and fall "
                               "outside the Tx/Rx heuristic bands - left unassigned."))
 
     # --- D/lambda defaults (S.465/S.580, eta = 0.55; 3.7 m fallback) ---
     f_tx = grp_info["freq_ghz"] if grp_info else None
-    f_rx = rx["freq_center_ghz"] if rx is not None else None
-    for ns, lbl, fh in (("gw_Gt", "Gt", f_tx), ("gw_Gr", "Gr", f_rx)):
+    for ns, lbl, fh in (("gw_Gt", "Gt", f_tx),):  # Gr is seeded from the beam chosen in Step 3
         res = _autofill_antenna_defaults(state, ns, fh)
         if res:
             bits.append(f"{lbl} calculator D/λ = {res['d_over_lambda']:.2f} ({res['note']})")
@@ -364,6 +380,20 @@ def import_station(state: AppState, station: Dict[str, Any],
                       "ahead, but please confirm manually."))
 
     return True, f"Imported {station['label']}: " + "; ".join(bits) + ".", notes
+
+
+def _fmt_bw(bw_hz: Optional[float]) -> str:
+    """36e6 -> '36 MHz', 12500 -> '12.5 kHz', None / 0 -> '—'."""
+    try:
+        bw = float(bw_hz)
+    except (TypeError, ValueError):
+        return "—"
+    if not bw > 0:
+        return "—"
+    for scale, unit in ((1e9, "GHz"), (1e6, "MHz"), (1e3, "kHz")):
+        if bw >= scale:
+            return f"{bw / scale:g} {unit}"
+    return f"{bw:g} Hz"
 
 
 # ===========================================================================
@@ -413,6 +443,26 @@ def build_itu_import(state: AppState, on_imported: Optional[Callable[[], None]] 
                      f"{', '.join(missing)}.").classes("text-caption text-grey-7")
         if itu.last_import_msg:
             ui.label(itu.last_import_msg).classes("text-positive")
+        if itu.all_frequencies:
+                ui.label("Imported frequency groups (occupied bandwidth = grp freq_max - "
+                    "freq_min span; “—” = no span, no bandwidth correction):"
+                    ).classes("text-caption text-grey-7")
+                ui.table(
+                    columns=[
+                        {"name": "f", "label": "Centre (GHz)", "field": "f", "align": "right"},
+                        {"name": "d", "label": "Dir", "field": "d", "align": "center"},
+                        {"name": "span", "label": "Span (MHz)", "field": "span", "align": "right"},
+                        {"name": "bw", "label": "Occupied BW", "field": "bw", "align": "right"},
+                        {"name": "pt", "label": "Pwr max (dBW)", "field": "pt", "align": "right"},
+                    ],
+                    rows=[{"i": i, "f": f"{g['freq_center_ghz']:.4f}",
+                        "d": {"E": "Tx", "R": "Rx"}.get(g.get("direction"), "?"),
+                        "span": f"{g['freq_max_mhz'] - g['freq_min_mhz']:g}",
+                        "bw": _fmt_bw(g.get("bandwidth_hz")),
+                        "pt": "—" if g.get("pwr_max_dbw") is None else f"{g['pwr_max_dbw']:.2f}"}
+                        for i, g in enumerate(itu.all_frequencies)],
+                    row_key="i",
+                ).props("dense flat bordered").classes("w-full")
 
         n = len(itu.stations)
         idx = min(max(int(_draft(state, "itu_station_idx", 0)), 0), n - 1)
@@ -758,7 +808,54 @@ def open_gain_calculator(state: AppState, ns: str,
 
         ui.separator()
 
+        # ---- operating sector (Gt only): Gt(alpha) per azimuth from the sector the dish can reach ----
+        sec_on = sec_fr = sec_to = sec_emin = sec_emax = None
+        if ns == "gw_Gt":
+            _section_title("Operating sector (optional)")
+            ui.label("Tick this when the antenna can point anywhere in an azimuth sector (not at one "
+                     "fixed satellite): Gt = Gmax inside the sector and falls off (Eq. 97) outside it. "
+                     "Then Step 5 and Step 9 use this per-azimuth Gt; φ above is not needed."
+                     ).classes("text-caption text-grey-7")
+            _s5 = state.step5_inputs
+            sec_on = ui.checkbox("Use operating sector for Gt(α)",
+                                 value=bool(_draft(state, f"{ns}_sector_on", False)),
+                                 on_change=lambda e: state.put_draft(f"{ns}_sector_on", bool(e.value)))
+            with ui.row().classes("w-full no-wrap q-gutter-sm") as sec_row:
+                sec_fr = _drafted_number(state, "Sector from azimuth (deg, clockwise)", f"{ns}_sec_fr",
+                                         _f(_s5.azm_fr, 0.0)).classes("col")
+                sec_to = _drafted_number(state, "Sector to azimuth (deg)", f"{ns}_sec_to",
+                                         _f(_s5.azm_to, 0.0)).classes("col")
+                sec_emin = _drafted_number(state, "Min elevation (deg)", f"{ns}_sec_emin", 0.0).classes("col")
+                sec_emax = _drafted_number(state, "Max elevation (deg)", f"{ns}_sec_emax", 90.0).classes("col")
+            sec_row.bind_visibility_from(sec_on, "value")
+            if _s5.azm_fr is not None and _s5.azm_to is not None:
+                ui.label(f"Imported ITU sector: {_s5.azm_fr:.1f}° → {_s5.azm_to:.1f}° "
+                         "(used as the default above; edit if needed).").classes("text-caption text-grey-7")
+
         def use_value() -> None:
+            sector = None
+            if sec_on is not None and sec_on.value:
+                sector = {"fr": _f(sec_fr.value) % 360.0, "to": _f(sec_to.value) % 360.0,
+                          "el_min": _f(sec_emin.value, 0.0), "el_max": _f(sec_emax.value, 90.0)}
+                if sector["el_min"] > sector["el_max"]:
+                    ui.notify("Sector: min elevation must not exceed max elevation.", type="negative")
+                    return
+                if sector["fr"] == sector["to"]:
+                    ui.notify("Sector: 'from' and 'to' azimuth are equal - enter the sector limits.",
+                              type="negative")
+                    return
+                # The sector does not need phi: Gmax and D/lambda are enough.
+                _lam, _diam, _dlm = _f(lam_in.value), _f(d_in.value), _f(dl_in.value)
+                _dl = (_dlm if _dlm > 0 else (_diam / _lam if (_lam > 0 and _diam > 0)
+                       else (s1.gain_get(ns, "dl_estimated") or s1.gain_get(ns, "dl_used"))))
+                if not _dl:
+                    r = calculations.resolve_antenna_defaults(_f(gmax_in.value), _diam, _lam, None, freq_hint)
+                    _dl = r["d_over_lambda"]
+                s1.gain_set(ns, "dl_used", _dl)
+                _gmax = _f(gmax_in.value) if _f(gmax_in.value) > 0 else calculations.gmax_from_d_over_lambda(_dl)
+                s1.gain_set(ns, "gmax_used", _gmax)
+                s1.gain_set(ns, "gain", _gmax)          # Step 1 shows Gmax; Step 5 recomputes Gt per azimuth
+                s1.gain_set(ns, "gain_branch", "operating sector: Gt = Gmax inside the sector")
             gain = s1.gain_get(ns, "gain")
             if gain is None:
                 ui.notify("Calculate G(φ) first.", type="negative")
@@ -778,6 +875,8 @@ def open_gain_calculator(state: AppState, ns: str,
                 "wavelength": lam if lam > 0 else None,
                 "diameter": diam if diam > 0 else None,
             }
+            if sector is not None:
+                geometry["sector"] = sector
             # Gt only: commit the coordinates the downstream steps read (the editable defaults
             # already live in the shared drafts). The Gr calculator describes the victim
             # station, so it must not overwrite the interferer's coordinates.
@@ -835,7 +934,14 @@ def step1_form(state: AppState) -> None:
             wr.gt = gain
             wr.gt_source = "(calculated via Eq. 84-97, Step 1)"
             wr.gt_geometry = geometry
-            ui.notify(f"Gt = {gain:.4f} dBi saved (calculated via Eq. 84-97).", type="positive")
+            if geometry.get("sector"):
+                sc = geometry["sector"]
+                wr.gt_source = (f"(operating sector {sc['fr']:.1f}°→{sc['to']:.1f}°, Gmax inside; "
+                                "Gt(α) per azimuth in Step 5)")
+                ui.notify(f"Operating sector saved: Gmax = {gain:.2f} dBi inside {sc['fr']:.1f}°→{sc['to']:.1f}°, "
+                          "Eq. 97 outside.", type="positive")
+            else:
+                ui.notify(f"Gt = {gain:.4f} dBi saved (calculated via Eq. 84-97).", type="positive")
             step1_form.refresh()
 
         ui.button("Open Gt calculator…", icon="calculate",

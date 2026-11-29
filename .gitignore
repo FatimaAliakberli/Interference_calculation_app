@@ -1,27 +1,15 @@
-# virtual environments
-venv/
-.venv/
-env/
-
-# Python
 __pycache__/
 *.pyc
-
-# PyInstaller output
+.venv/
+venv/
 build/
 dist/
 *.spec
-
-# IDE / OS
-.vscode/
-.idea/
-.DS_Store
-Thumbs.db
-
-# local app output
+tiles/
+horizon_debug/
+last_step*_debug.txt
 *.log
-autosave.json
-
-# Ignore large data files that exceed GitHub's 100MB limit
-data_sources/azerbaijan_dem.tif
-data_sources/horizon_grid.db
+autosave*.json
+.idea/
+.vscode/
+data_sources/

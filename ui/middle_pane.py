@@ -24,6 +24,7 @@ How a map is built
        -> add_country_borders          (optional)
        -> add_coordination_contour     (if a Step 5 contour exists)
        -> add_interference_zones + legend (if border analysis rows exist)
+       -> add_shielding_overlay        (optional "Site shielding / horizon effect", see below)
        -> add_dem_overlay              (optional, only if the DEM file exists)
    and writes ``map_<freq_tag>_<8 hex>.html`` into ``STATIC_MAPS_DIR``. EVERY build gets a
    NEW file name, so a file an iframe is showing is never overwritten or replaced. The maps
@@ -44,6 +45,7 @@ frequencies changed, without building any map.
 """
 from __future__ import annotations
 
+import copy
 import inspect
 import logging
 import math
@@ -105,7 +107,8 @@ _BADGE_STYLE = {
     "error": ("\U0001F534", "negative"),   # red circle
     "off": ("\u26AA", "grey"),             # white circle: layer not requested / nothing to draw
 }
-_BADGE_LAYERS = (("contour", "Contour"), ("sectors", "Sectors"), ("borders", "Borders"), ("dem", "DEM"))
+_BADGE_LAYERS = (("contour", "Contour"), ("sectors", "Sectors"), ("shielding", "Shielding"),
+                 ("borders", "Borders"), ("dem", "DEM"))
 
 
 # ---------------------------------------------------------------------------
@@ -251,7 +254,7 @@ def build_split_layout(selected_freqs: List[Optional[float]], state: AppState,
     def make_cell(freq: Optional[float]) -> None:
         cell = ui.column().classes("lbc-split-cell")
         with cell:
-            ui.label(frequency_label(state, freq)).classes("lbc-split-title text-subtitle2")
+            ui.label(frequency_label(state, freq)).classes("lbc-split-title text-caption text-grey-6")
         cells.append((freq, cell))
 
     container = ui.column().classes("lbc-split" + (" lbc-split-fill" if fill else ""))
@@ -292,6 +295,12 @@ class _MapRequest:
     zoom: int = DEFAULT_ZOOM
     has_border_rows: bool = False
     freq_tag: str = "default"             # names this frequency's files inside STATIC_MAPS_DIR
+    # Site shielding / horizon effect overlay (AP7 Eq. 23-25). ``shielding_inputs`` is PLAIN data
+    # copied on the UI thread (see _snapshot); the heavy computation runs in _build_map_file.
+    show_shielding: bool = False
+    shielding_inputs: Optional[Dict[str, Any]] = None
+    shielding_unavailable: str = ""       # why there is nothing to compute (switch on, no inputs)
+    map_version: int = 0                  # state.map_rebuild_version the snapshot was taken at
 
 
 def _earth_station_coords(state: AppState) -> Optional[Tuple[float, float]]:
@@ -402,6 +411,16 @@ def _build_zone_results(
             "limit_db": limit_db,
             "status": base_status,
         }
+        # LOS radio horizon (km) from the border-analysis row, used by the map to split the
+        # sector into a line-of-sight part and a beyond-horizon part. Only added when present:
+        # a None here would also stop _merge_shielding from filling the key in later.
+        los_horizon = row.get("los_horizon_km")
+        if _is_finite_number(los_horizon):
+            zone["los_horizon_km"] = float(los_horizon)
+        # Spherical-earth diffraction loss (dB) from the same row; informational, same guard.
+        sph_loss = row.get("spherical_earth_loss_db")
+        if _is_finite_number(sph_loss):
+            zone["sph_earth_loss_db"] = float(sph_loss)
         
         # 2. Check if diffraction was applied
         diff = row.get("diffraction_result")
@@ -419,6 +438,85 @@ def _build_zone_results(
     return zones, skipped
 
 
+
+# Keys the shielding metrics add to a zone dict (add keys only - existing keys are never touched).
+_SHIELDING_ZONE_KEYS = (
+    "eps_h", "ah_db", "km_lost", "km_lost_pct", "mode1_actual_km", "mode1_flat_km",
+    "final_actual_km", "final_flat_km", "final_km_lost", "final_km_lost_pct", "set_by",
+    "los_horizon_km", "excess_loss_db", "ah_part", "other_part", "excess_note",
+    "border_excess_loss_db", "border_ah_part", "border_other_part",
+)
+
+
+def _merge_shielding(zones: List[Dict[str, Any]], metrics: Dict[float, Dict[str, Any]]) -> int:
+    """Add the shielding metrics to the zone dicts built by ``_build_zone_results`` (keys are only
+    ADDED, so a popup shows the extra block when they are present). The zone's azimuth is matched
+    to the metrics' azimuth by rounding. Returns how many zones got metrics."""
+    by_az = {int(round(float(az))) % 360: m for az, m in metrics.items()}
+    n = 0
+    for zone in zones:
+        try:
+            m = by_az.get(int(round(float(zone.get("azimuth")))) % 360)
+        except (TypeError, ValueError):
+            m = None
+        if m is None:
+            continue
+        for key in _SHIELDING_ZONE_KEYS:
+            if key in m and key not in zone:
+                zone[key] = m[key]
+        n += 1
+    return n
+
+
+def _shielding_inputs(state: AppState, freq: Optional[float], fr: Optional[FrequencyResults],
+                      rows: Optional[List[Dict[str, Any]]]) -> Tuple[Optional[Dict[str, Any]], str]:
+    """PLAIN-data copy of everything compute_curvature_overlay needs for ONE frequency
+    (UI thread). Returns ``(inputs, "")`` or ``(None, reason)``.
+
+    Each frequency's map uses its own inputs, exactly as the border analysis does
+    (``right_pane._frequency_context``: base frequency = Step 1-3 values incl. the bandwidth
+    correction applied to Pt; other frequencies = the values Step 5 calculated them with)."""
+    if fr is None or not fr.mode1_profile:
+        return None, "run Step 5 first"
+    try:
+        from ui.right_pane import _diff_cfg, _frequency_context      # lazy: right_pane imports this module
+    except Exception as e:                                           # noqa: BLE001
+        return None, f"inputs unavailable ({e})"
+    try:
+        ctx = _frequency_context(state, fr)
+        params = copy.deepcopy(ctx["params"])
+        f = float(params["frequency_GHz"])
+        wr = state.wizard_results
+        geom = copy.deepcopy(wr.gt_geometry) if wr.gt_geometry else None
+        inp = fr.mode1_result.get("inputs") if isinstance(fr.mode1_result, dict) else None
+        if geom and inp and not inp.get("is_base"):
+            # Same re-targeting Step 5 used: only the frequency-dependent antenna terms differ.
+            if inp.get("d_over_lambda") is not None:
+                geom["d_over_lambda"] = float(inp["d_over_lambda"])
+            if inp.get("gmax") is not None:
+                geom["gmax"] = float(inp["gmax"])
+        cfg = _diff_cfg(state)
+        border_rows = None
+        if rows:
+            border_rows = []
+            for r in rows:
+                ov = r.get("overlap")
+                border_rows.append({
+                    "azimuth_deg": r.get("azimuth_deg"), "border_km": r.get("border_km"),
+                    "overlap": (r.get("in_result") is not None) if ov is None else bool(ov)})
+        return {
+            "params": params, "pt": float(ctx["pt"]),
+            "gt": float(ctx["gt"]) if ctx["gt"] is not None else 0.0,
+            "gr": float(ctx["gx"]), "pr_p": float(ctx["pr_p"]), "gt_geometry": geom,
+            "mode2_result": copy.deepcopy(fr.mode2_result) if isinstance(fr.mode2_result, dict) else None,
+            "frequency_ghz": f,
+            "es_height_m": float(cfg["es_height_m"]), "target_height_m": float(cfg["target_height_m"]),
+            "border_rows": border_rows,
+        }, ""
+    except Exception as e:                                           # noqa: BLE001
+        log.warning("Shielding inputs for %s could not be prepared: %s", freq, e)
+        return None, f"inputs unavailable ({e})"
+
 def _skip_summary(skipped: Dict[str, Any]) -> str:
     """'no border found 3, no overlap (normal) 20, calc error 1' (non-zero entries only).
     Values may be lists of azimuths or plain counts."""
@@ -432,7 +530,8 @@ def _skip_summary(skipped: Dict[str, Any]) -> str:
 
 
 def _snapshot(
-    state: AppState, freq: Optional[float], *, show_borders: bool, show_dem: bool, dem_opacity: float
+    state: AppState, freq: Optional[float], *, show_borders: bool, show_dem: bool, dem_opacity: float,
+    show_shielding: bool = False,
 ) -> Optional[_MapRequest]:
     """Copy what ONE frequency's map needs out of AppState (UI thread). None = no location yet."""
     coords = _earth_station_coords(state)
@@ -452,6 +551,11 @@ def _snapshot(
     dem_path = state.border.effective_dem_path          # sentinel -> real path
     dem_ok = _dem_overlay_available(dem_path)           # source GeoTIFF OR prebuilt PNG hillshade
 
+    # Site shielding overlay: plain data only (deep copies), and only when the switch is on.
+    shield_inputs, shield_why = (None, "")
+    if show_shielding:
+        shield_inputs, shield_why = _shielding_inputs(state, freq, fr, rows)
+
     return _MapRequest(
         es_lat=es_lat,
         es_lon=es_lon,
@@ -466,12 +570,38 @@ def _snapshot(
         dem_requested=bool(show_dem),
         has_border_rows=bool(rows),
         freq_tag=_freq_tag(freq),
+        show_shielding=bool(show_shielding),
+        shielding_inputs=shield_inputs,
+        shielding_unavailable=shield_why,
+        map_version=int(state.map_rebuild_version),
     )
 
 
 # ---------------------------------------------------------------------------
 # Worker (runs in a thread - no NiceGUI / AppState access in here)
 # ---------------------------------------------------------------------------
+def _compute_shielding(req: _MapRequest) -> Optional[Any]:
+    """Run (or fetch from the small cache) the per-azimuth site-shielding metrics for ONE map.
+    Worker thread: uses only the plain data in ``req.shielding_inputs``. Returns the
+    ``OverlayResult`` or None when there are no inputs."""
+    inp = req.shielding_inputs
+    if not inp:
+        return None
+    from core import curvature_overlay as co_mod
+    p = inp["params"]
+    key = co_mod.cache_key(
+        inp["frequency_ghz"], req.es_lat, req.es_lon, p.get("p_percent"),
+        # params hash + every other input that changes the metrics (Pt, Gt, Gr, Pr(p), geometry,
+        # Mode 2, heights, border distances), so a stale entry can never be returned.
+        co_mod.inputs_hash(p, inp["pt"], inp["gt"], inp["gr"], inp["pr_p"], inp["gt_geometry"],
+                           inp["mode2_result"], inp["es_height_m"], inp["target_height_m"],
+                           inp["border_rows"]),
+        req.map_version)
+    return co_mod.cached_overlay(key, lambda: co_mod.compute_curvature_overlay(
+        p, inp["pt"], inp["gt"], inp["gr"], inp["pr_p"], inp["gt_geometry"], inp["mode2_result"],
+        inp["frequency_ghz"], inp["es_height_m"], inp["target_height_m"], inp["border_rows"]))
+
+
 def _build_map_file(req: _MapRequest) -> Dict[str, Any]:
     """Build the Folium map and write it to a NEW, uniquely named file in STATIC_MAPS_DIR.
 
@@ -491,6 +621,7 @@ def _build_map_file(req: _MapRequest) -> Dict[str, Any]:
             from core import map_visualization as mv
         except ImportError:
             import map_visualization as mv  # type: ignore[no-redef]
+        from core import curvature_overlay as co
     except ImportError as e:
         return {
             "ok": False,
@@ -514,8 +645,10 @@ def _build_map_file(req: _MapRequest) -> Dict[str, Any]:
             # Look for the bundled borders in data_sources (resolved with get_resource_path, so
             # it works from any working directory and inside a PyInstaller build).
             local_borders_path = None
-            # Bundled GeoJSON first, then the older shapefile / coastline fallbacks.
-            for name in ["ne_10m_admin_0_countries.geojson", "ne_10m_admin_0_countries.shp",
+            # Same preference as core.country_borders / core.path_composition: the 10 m .shp
+            # first (one dataset for the map, border detection and path composition), then the
+            # .geojson, then the older coastline fallback.
+            for name in ["ne_10m_admin_0_countries.shp", "ne_10m_admin_0_countries.geojson",
                          "ne_10m_coastline.shp"]:
                 candidate = get_resource_path(os.path.join("data_sources", name))
                 if os.path.exists(candidate):
@@ -550,8 +683,30 @@ def _build_map_file(req: _MapRequest) -> Dict[str, Any]:
     else:
         layers_status["contour"] = mv.layer_status(False, "none - run Step 5", severity="off")
 
+    # ---- site shielding / horizon effect: heavy part (worker thread) ----------------------
+    # Wrapped in its OWN try/except: a failure only adds a status + a warning and never
+    # prevents the rest of the map from being built. Done BEFORE the sectors so that their
+    # popups can show the shielding block (keys are only added to the zone dicts).
+    shield_overlay: Optional[Any] = None            # core.curvature_overlay.OverlayResult
+    if req.show_shielding:
+        try:
+            shield_overlay = _compute_shielding(req)
+            if shield_overlay is None:
+                layers_status["shielding"] = mv.layer_status(
+                    False, req.shielding_unavailable or "no data", severity="warn",
+                    detail="Site-shielding effect not computed: "
+                           + (req.shielding_unavailable or "no inputs"))
+            else:
+                _merge_shielding(req.zones, shield_overlay)
+        except Exception as e:
+            log.exception("site shielding computation failed")
+            shield_overlay = None
+            layers_status["shielding"] = mv.layer_status(False, "Error", severity="error", detail=str(e))
+            warnings.append(f"Site-shielding effect could not be computed: {e}")
+
     # ---- PASS/FAIL sectors (pane above the DEM) - one try/except PER SECTOR --------
     skipped: Dict[str, List[Any]] = {r: list(req.skipped_by_reason.get(r, [])) for r in SKIP_REASONS}
+    legend_done = False
     n_rows_total = len(req.zones) + sum(len(v) for v in skipped.values())
     if req.has_border_rows:
         drawn = 0
@@ -570,7 +725,9 @@ def _build_map_file(req: _MapRequest) -> Dict[str, Any]:
                     log.warning("Sector at azimuth %s skipped (%s): %s", az, SKIP_CALC_ERROR, e)
                     skipped[SKIP_CALC_ERROR].append(az)
             if drawn:
-                m.get_root().html.add_child(mv.folium.Element(mv.create_interference_legend()))
+                m.get_root().html.add_child(mv.folium.Element(
+                    mv.create_interference_legend(include_shielding=shield_overlay is not None)))
+                legend_done = True
         except Exception as e:              # setup failure (pyproj missing, ...): no sectors at all
             log.exception("interference sectors could not be set up")
             for zone in req.zones[drawn:]:
@@ -596,6 +753,39 @@ def _build_map_file(req: _MapRequest) -> Dict[str, Any]:
     else:
         layers_status["sectors"] = mv.layer_status(
             False, "no analysis", severity="off", total=0, skipped={r: 0 for r in SKIP_REASONS})
+
+    # ---- site shielding overlay layer (own pane above the DEM, toggleable) ------------------
+    if shield_overlay is not None:
+        try:
+            from pyproj import Geod
+            half_width = None
+            if req.zones:
+                # Same half-width as the sectors, but never wider than the metrics' own azimuth
+                # spacing, so the wedges tile instead of overlapping when some rows were skipped.
+                half_width = min(mv.interference_half_width(req.zones),
+                                 mv.interference_half_width([{"azimuth": a} for a in shield_overlay]))
+            st = mv.add_shielding_overlay(
+                m, req.es_lat, req.es_lon, shield_overlay, Geod(ellps="WGS84"), half_width=half_width,
+                es_height_m=req.shielding_inputs["es_height_m"],
+                target_height_m=req.shielding_inputs["target_height_m"],
+                skipped=shield_overlay.skipped)
+            summary = co.summarize_overlay(shield_overlay, shield_overlay.skipped)
+            st["summary"] = summary["text"]
+            tip = [summary["text"]]
+            if not shield_overlay.band_ok:
+                tip.append("Excess loss over free space: " + co.EXCESS_NOT_AVAILABLE + ".")
+            if shield_overlay.skipped:
+                tip.append("Skipped (no horizon data): " + ", ".join(
+                    f"{a:g}\u00b0" for a in sorted(shield_overlay.skipped)) + ".")
+            st["detail"] = " ".join(tip)
+            st["summary_counts"] = {k: v for k, v in summary.items() if k not in ("text", "skipped_azimuths")}
+            layers_status["shielding"] = st
+            if st["ok"] and not legend_done:
+                m.get_root().html.add_child(mv.folium.Element(mv.create_shielding_legend()))
+        except Exception as e:
+            log.exception("site shielding overlay could not be drawn")
+            layers_status["shielding"] = mv.layer_status(False, "Error", severity="error", detail=str(e))
+            warnings.append(f"Site-shielding overlay could not be drawn: {e}")
 
     # ---- DEM hillshade (pane below the default overlay pane) ----------------------
     if req.show_dem and req.dem_path:
@@ -656,6 +846,8 @@ def badge_specs(layers_status: Optional[Dict[str, Dict[str, Any]]]) -> List[Tupl
         reason = str(st.get("reason") or "")
         if key == "sectors" and severity != "off":
             text = f"{label} ({st.get('count', 0)}/{st.get('total', 0)})"
+        elif key == "shielding" and st.get("summary") and severity != "off":
+            text = str(st["summary"])           # "Shielding changes Mode 1 range on N of M azimuths ..."
         elif severity == "ok" and reason in ("", "OK"):
             text = label
         else:
@@ -708,18 +900,40 @@ def build_middle_pane(state: AppState) -> Callable[[], Awaitable[None]]:
     dem_available = _dem_overlay_available(dem_path)
 
     # ---- toolbar ---------------------------------------------------------
-    with ui.row().classes("w-full items-center no-wrap q-gutter-sm"):
-        borders_cb = ui.checkbox("Show country borders", value=True)
-        dem_cb = ui.checkbox("Show DEM hillshade", value=False)
+    # with ui.row().classes("w-full items-center no-wrap q-gutter-sm"):
+    #     borders_cb = ui.checkbox("Borders", value=True)
+    #     dem_cb = ui.checkbox("DEM", value=False)
+    #     shield_cb = ui.checkbox("Site-shielding", value=False)
+    #     shield_cb.tooltip("Site shielding / horizon effect (AP7 Eq. 23-25): per azimuth, how much "
+    #                       "range the horizon removes (orange) or adds (blue). Beyond-horizon loss is "
+    #                       "modelled inside AP7 L5/L6; there is no separate curvature term.")
+    #     if not dem_available:
+    #         dem_cb.disable()
+    #         dem_cb.tooltip(f"DEM not found at {dem_path!r}")
+    #     with ui.column().classes("gap-0").style("min-width: 130px"):
+    #         ui.label("DEM opacity").classes("text-caption text-grey-7")
+    #         opacity_slider = ui.slider(min=0.0, max=1.0, step=0.05, value=0.5)
+    #         opacity_slider.bind_enabled_from(dem_cb, "value")
+    #     ui.space()
+    #     rebuild_btn = ui.button("Rebuild Map", icon="refresh")
+
+
+
+        # ---- toolbar ---------------------------------------------------------
+    # Removed 'no-wrap' and added flex-wrap so items drop to a new line on narrow screens.
+    with ui.row().classes("w-full items-center q-gutter-sm").style("flex-wrap: wrap;"):
+        borders_cb = ui.checkbox("Borders", value=True)
+        dem_cb = ui.checkbox("DEM", value=False)
         if not dem_available:
             dem_cb.disable()
             dem_cb.tooltip(f"DEM not found at {dem_path!r}")
-        with ui.column().classes("gap-0").style("min-width: 130px"):
+        with ui.column().classes("gap-0").style("min-width: 100px"):
             ui.label("DEM opacity").classes("text-caption text-grey-7")
             opacity_slider = ui.slider(min=0.0, max=1.0, step=0.05, value=0.5)
             opacity_slider.bind_enabled_from(dem_cb, "value")
         ui.space()
-        rebuild_btn = ui.button("Rebuild Map", icon="refresh")
+        # Made button 'dense' and shorter label to save horizontal space
+        rebuild_btn = ui.button("Rebuild", icon="refresh").props("dense unelevated")
 
     status = ui.label("").classes("text-caption text-grey-7")
 
@@ -817,7 +1031,8 @@ def build_middle_pane(state: AppState) -> Callable[[], Awaitable[None]]:
         versions["built"] = state.map_rebuild_version
         snapshots: List[Tuple[Optional[float], Optional[_MapRequest]]] = [
             (f, _snapshot(state, f, show_borders=bool(borders_cb.value), show_dem=bool(dem_cb.value),
-                          dem_opacity=float(opacity_slider.value)))
+                          dem_opacity=float(opacity_slider.value),
+                          show_shielding=False))
             for f in freqs
         ]
         if all(req is None for _f, req in snapshots):
@@ -884,23 +1099,50 @@ def build_middle_pane(state: AppState) -> Callable[[], Awaitable[None]]:
                 # Caption: what is (and isn't) on this frequency's map.
                 layers = result.get("layers_status") or {}
                 _render_badges(cell, layers)
+                # notes: List[str] = []
+                # if req.contour:
+                #     any_contour = True
+                # else:
+                #     notes.append("No contour for this frequency - run Step 5.")
+                # if not req.has_border_rows:
+                #     notes.append("Run border analysis to see PASS/FAIL sectors.")
+                # elif _skip_summary((layers.get("sectors") or {}).get("skipped") or {}):
+                #     notes.append("Sectors not drawn: "
+                #                  + _skip_summary(layers["sectors"]["skipped"]) + ".")
+                # elif not req.zones:
+                #     notes.append("Border analysis has no azimuth with both a border crossing and a limit_db.")
+                # if req.show_shielding and (layers.get("shielding") or {}).get("severity") in ("warn", "error"):
+                #     notes.append("Site-shielding effect not drawn: "
+                #                  + str((layers["shielding"].get("reason") or "error")) + ".")
+                # if dem_cb.value and not req.show_dem:
+                #     notes.append("DEM hillshade skipped (file not found).")
+                # elif dem_cb.value and not (layers.get("dem") or {}).get("ok", True):
+                #     notes.append(f"DEM hillshade skipped ({layers['dem'].get('reason', 'error')}).")
+                # cell.status.set_text(" ".join(notes))
+
+
                 notes: List[str] = []
-                if req.contour:
-                    any_contour = True
-                else:
-                    notes.append("No contour for this frequency - run Step 5.")
+                # Only show notes if something is actually missing or broken
+                if not req.contour:
+                    notes.append("⚠️ No contour - run Step 5.")
                 if not req.has_border_rows:
-                    notes.append("Run border analysis to see PASS/FAIL sectors.")
-                elif _skip_summary((layers.get("sectors") or {}).get("skipped") or {}):
-                    notes.append("Sectors not drawn: "
-                                 + _skip_summary(layers["sectors"]["skipped"]) + ".")
-                elif not req.zones:
-                    notes.append("Border analysis has no azimuth with both a border crossing and a limit_db.")
+                    notes.append("⚠️ Run border analysis for sectors.")
+                
+                # Only show skip summary if it's an error (calc error), not normal skips
+                skipped = (layers.get("sectors") or {}).get("skipped") or {}
+                if skipped.get("calc error"):
+                    notes.append(f"⚠️ {len(skipped['calc error'])} sectors failed to draw.")
+                    
                 if dem_cb.value and not req.show_dem:
-                    notes.append("DEM hillshade skipped (file not found).")
-                elif dem_cb.value and not (layers.get("dem") or {}).get("ok", True):
-                    notes.append(f"DEM hillshade skipped ({layers['dem'].get('reason', 'error')}).")
-                cell.status.set_text(" ".join(notes))
+                    notes.append("⚠️ DEM file not found.")
+                    
+                cell.status.set_text("  |  ".join(notes))
+
+
+
+
+
+
                 for w in result["warnings"]:
                     if w not in warnings_seen:      # the same warning would repeat for every map
                         warnings_seen.append(w)

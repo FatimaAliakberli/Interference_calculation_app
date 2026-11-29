@@ -36,7 +36,7 @@ from core.app_paths import get_resource_path
 # BorderState.dem_path holds this sentinel instead and every consumer resolves it at runtime
 # with resolve_dem_path().
 BUNDLED_DEM_SENTINEL = "__BUNDLED_DEM__"
-BUNDLED_DEM_RELPATH = "data_sources/azerbaijan_dem.tif"
+BUNDLED_DEM_RELPATH = "data_sources/azerbaijan_dem_16bit.tif"
 
 
 def resolve_dem_path(value: Optional[str]) -> str:
@@ -178,6 +178,9 @@ class WizardResults:
     # was *missing*. Here they are None until set, so use `state.wizard_results.final_te or 150.0`.
     final_te: Optional[float] = None
     final_b: Optional[float] = None
+    # Which modulation row of the ITU table the saved Gr / Pr(p) / Te / B came from:
+    # "A", "N" or None (the table row is not A/N specific, or the values were typed/calculated).
+    victim_modulation: Optional[str] = None
 
     def reset(self) -> None:
         _reset_fields(self)
@@ -225,6 +228,9 @@ class Step3Selection:
     # Every band the user accepted in the Step 3 picker: {band_str: center_freq_ghz}
     band_freq_map: Dict[str, float] = field(default_factory=dict)
     freq_candidates: List[Any] = field(default_factory=list)
+    # A / N policy for victim rows that exist in both modulations: "A", "N" or "WORST"
+    # (the row with the largest Gr - Pr(p), i.e. the largest Lb(p) / coordination distance).
+    victim_modulation: str = "WORST"
 
     def reset(self) -> None:
         _reset_fields(self)
@@ -254,6 +260,14 @@ class Step5Inputs:
     # Raw record from the precomputed horizon grid DB ("ppd_horizon_profile").
     horizon_profile: Optional[Dict[str, Any]] = None
 
+    # Operating azimuth sector of the earth station (ITU SNS e_stn.azm_fr / azm_to, degrees,
+    # clockwise from North; the sector may wrap through 0, e.g. 350 -> 10). Set by the ITU
+    # import. DISPLAY ONLY: it drives the "sector overlay" on the Step 5 polar plot. The
+    # coordination-distance maths always runs for EVERY azimuth, with Gt(alpha) falling to the
+    # -10 dBi back-lobe floor outside the main beam by the Eq. 97 pattern itself.
+    azm_fr: Optional[float] = None
+    azm_to: Optional[float] = None
+
     # Auto-fetched altitude, and the (lat, lon, db_path) it was fetched for so the
     # DB is only re-queried when something relevant changed.
     altitude_val: float = 0.0
@@ -272,6 +286,13 @@ class Step5Inputs:
     # (lat, lon, altitude, freq, p) the auto-fill was last computed for, so user
     # overrides are only reset when one of those inputs actually changes.
     autofill_sig: Optional[Tuple[Any, ...]] = None
+
+    # ITU bandwidth mismatch correction (dB, negative) that Step 5 applied to Pt of the BASE
+    # (saved) frequency; None / 0 = none applied. Step 7/8 add it to the Step 2 Pt so the border
+    # analysis and the mitigation work with the same effective Pt as the Step 5 run.
+    base_bw_reduction_db: Optional[float] = None
+    # One-line explanation of that correction (or why none was applied), shown in Step 8.
+    base_bw_note: Optional[str] = None
 
     def reset(self) -> None:
         _reset_fields(self)
@@ -429,12 +450,18 @@ class ItuImport:
     # EVERY frequency group (grp row) of the imported station, Tx and Rx, in table order -
     # the dicts of itu_import.extract_all_frequencies(): index, grp_id, freq_min_mhz,
     # freq_max_mhz, freq_center_ghz, emi_rcp, direction ('E'/'R'/None), direction_source,
-    # beam_name, noise_t, pwr_max_dbw, ant_gain_dbi, ant_diam_m. Multi-frequency
+    # beam_name, noise_t, pwr_max_dbw, bandwidth_hz, ant_gain_dbi, ant_diam_m. Multi-frequency
     # analysis iterates this list; ``freqs`` above is the same data split by direction.
     all_frequencies: List[Dict[str, Any]] = field(default_factory=list)
     # Victim (receive) operating frequency in GHz - set by the ITU import or the Step 3
     # "Use frequencies from imported ITU MDB file" picker; read by the Gr calculator.
     victim_freq_ghz: Optional[float] = None
+    # Step 3: the beam the user chose as the victim (itu_import.list_beams() key "BEAM|R"), the
+    # index of the chosen frequency group inside that beam, and the direction used to pick the
+    # ITU table ('R' -> Table 8, 'E' -> Table 7; Table 9 as fallback).
+    victim_beam_key: Optional[str] = None
+    victim_group_index: Optional[int] = None
+    victim_beam_direction: Optional[str] = None
 
     def reset(self) -> None:
         _reset_fields(self)
@@ -733,6 +760,7 @@ LEGACY_KEYS: Dict[str, Tuple[str, str]] = {
     "gr_pr_source": ("wizard_results", "gr_pr_source"), "lb_p": ("wizard_results", "lb_p"),
     "ptd_result": ("wizard_results", "ptd_result"), "prd_result": ("wizard_results", "prd_result"),
     "final_te": ("wizard_results", "final_te"), "final_b": ("wizard_results", "final_b"),
+    "victim_modulation": ("wizard_results", "victim_modulation"),
     # step1
     "step1_es_lat": ("step1", "es_lat"), "step1_es_lon": ("step1", "es_lon"),
     "step1_sat_lon": ("step1", "sat_lon"),
@@ -748,6 +776,8 @@ LEGACY_KEYS: Dict[str, Tuple[str, str]] = {
     "vd_gr_calculated": ("victim_lookup", "gr_calculated"),
     "vd_pr_calculated": ("victim_lookup", "pr_calculated"),
     # step5_inputs
+    "s5_base_bw_reduction_db": ("step5_inputs", "base_bw_reduction_db"),
+    "s5_base_bw_note": ("step5_inputs", "base_bw_note"),
     "step5_ready": ("step5_inputs", "ready"), "ppd_params": ("step5_inputs", "ppd_params"),
     "ppd_horizon_profile": ("step5_inputs", "horizon_profile"),
     "ppd_altitude_val": ("step5_inputs", "altitude_val"),
@@ -784,4 +814,6 @@ LEGACY_KEYS: Dict[str, Tuple[str, str]] = {
     "itu_mdb_freqs": ("itu_import", "freqs"),
     "itu_mdb_all_frequencies": ("itu_import", "all_frequencies"),   # new (multi-frequency)
     "victim_freq_ghz": ("itu_import", "victim_freq_ghz"),
+    "s5_azm_fr": ("step5_inputs", "azm_fr"),
+    "s5_azm_to": ("step5_inputs", "azm_to"),
 }

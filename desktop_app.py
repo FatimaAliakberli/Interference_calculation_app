@@ -27,6 +27,12 @@ import sys
 import logging
 from logging.handlers import RotatingFileHandler
 
+# Headless matplotlib backend: the polar plots are rendered to images by ui.pyplot. The default
+# TkAgg backend on Windows would create Tk objects in a NiceGUI worker thread, which prints
+# "main thread is not in main loop" / "Tcl_AsyncDelete" errors on exit. Must run before any
+# matplotlib import (env var is inherited by the native-mode child process too).
+os.environ["MPLBACKEND"] = "Agg"
+
 import multiprocessing
 multiprocessing.freeze_support()
 

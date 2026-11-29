@@ -4,7 +4,7 @@ tools/prepare_dem_overlay.py - one-off build step: turn the bundled DEM GeoTIFF 
 hillshade PNG that the map can show with a plain Leaflet ImageOverlay (no rasterio at runtime).
 
 Pipeline
-  1. read the source DEM GeoTIFF (default: data_sources/azerbaijan_dem.tif)
+  1. read the source DEM GeoTIFF (default: data_sources/azerbaijan_dem_16bit.tif)
   2. reproject it to Web Mercator (EPSG:3857) - the projection Leaflet stretches an
      ImageOverlay in, so the PNG lines up with the tiles exactly
   3. downsample so the longest side is <= --max-dim pixels (default 2000); the DEM is
@@ -150,8 +150,8 @@ def prepare(dem_path: Path, out_dir: Path, max_dim: int = 2000,
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Build the static DEM hillshade PNG + bounds JSON.")
-    ap.add_argument("--dem", type=Path, default=Path(get_resource_path("data_sources/azerbaijan_dem.tif")),
-                    help="source DEM GeoTIFF (default: data_sources/azerbaijan_dem.tif)")
+    ap.add_argument("--dem", type=Path, default=Path(get_resource_path("data_sources/azerbaijan_dem_16bit.tif")),
+                    help="source DEM GeoTIFF (default: data_sources/azerbaijan_dem_16bit.tif)")
     ap.add_argument("--out-dir", type=Path, default=Path(get_resource_path("data_sources")),
                     help="output folder (default: data_sources)")
     ap.add_argument("--max-dim", type=int, default=2000, help="max width/height in px (default 2000)")

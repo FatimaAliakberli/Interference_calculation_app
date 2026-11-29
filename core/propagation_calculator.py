@@ -164,13 +164,13 @@ def dmin(frequency_GHz, zeta_deg):
 
     f = frequency_GHz
     if f <= 40.0:
-        return dx
+        return 100.0 + (be - f) / 2.0
     elif f <= 54.0:
-        return (dx * (54.0 - f) + 100.0 * (f - 40.0)) / 14.0
+        return (dx * (54.0 - f) + 10.0 * (f - 40.0)) / 14.0
     elif f <= 66.0:
-        return 100.0
+        return 10.0
     elif f <= 75.0:
-        return (100.0 * (75.0 - f) + 45.0 * (f - 66.0)) / 9.0
+        return (10.0 * (75.0 - f) + 45.0 * (f - 66.0)) / 9.0
     elif f <= 90.0:
         return 45.0
     else:  # f <= 105
@@ -922,7 +922,7 @@ def run_mode1_790_60000(Lb_p, frequency_GHz, p_percent, zone, horizon_elevation_
         iterations += 1
 
         tau = tau_S3(dlm_km)                        # Eq. 45
-        mu1 = mu1_S3(dtm_km, tau)                    # Eq. 46
+        mu1 = mu1_S3(dlm_km, tau)                    # Eq. 46 (uses dlm = longest inland distance, NOT dtm)
         sigma = sigma_S3(tau, di)                    # Eq. 47
         mu2 = mu2_S3(di, sigma)                      # Eq. 48
         mu4 = mu4_S3(latitude_deg, mu1)              # Eq. 49a/49b
@@ -944,7 +944,7 @@ def run_mode1_790_60000(Lb_p, frequency_GHz, p_percent, zone, horizon_elevation_
         if di >= dmax1_val:  # Eq. 32b
             di = dmax1_val
             tau = tau_S3(dlm_km)
-            mu1 = mu1_S3(dtm_km, tau)
+            mu1 = mu1_S3(dlm_km, tau)
             sigma = sigma_S3(tau, di)
             mu2 = mu2_S3(di, sigma)
             mu4 = mu4_S3(latitude_deg, mu1)
@@ -1064,10 +1064,11 @@ def calculate_path_loss_with_diffraction(
     frequency_GHz, distance_km, latitude_deg,
     es_lat, es_lon, es_height_m,
     target_lat, target_lon, target_height_m,
-    dem_path=None, num_points=100,
+    dem_path=None, num_points=100, *, base_loss_override_dB=None,
 ):
     """
     FSPL + Gaseous Absorption (free_space_path_loss_with_gases, above),
+    or `base_loss_override_dB` when given (e.g. the AP7 S3 Lpred without Ah),
     PLUS an ITU-R P.526 single knife-edge terrain diffraction loss
     computed from a DEM (core/terrain_diffraction.py), if one is
     available and actually covers the path.
@@ -1114,7 +1115,10 @@ def calculate_path_loss_with_diffraction(
         skipped entirely (base FSPL + gases only).
     num_points : int
         Number of DEM samples along the path (see
-        terrain_diffraction.extract_elevation_profile). Default 100.
+        terrain_diffraction.extract_elevation_profile). Default 100; the app's
+        "DEM samples per path" control allows 50 ... 500. The Earth-curvature
+        bulge (k = 4/3) is always added to the terrain by
+        terrain_diffraction.calculate_knife_edge_diffraction.
 
     Returns
     -------
@@ -1128,7 +1132,10 @@ def calculate_path_loss_with_diffraction(
             "diffraction_warning": str or None,  # why diffraction wasn't applied, when it wasn't
         }
     """
-    base_loss = free_space_path_loss_with_gases(frequency_GHz, distance_km, latitude_deg)
+    if base_loss_override_dB is not None:
+        base_loss = float(base_loss_override_dB)
+    else:
+        base_loss = free_space_path_loss_with_gases(frequency_GHz, distance_km, latitude_deg)
 
     diffraction_loss = 0.0
     diffraction_detail = None
@@ -1502,48 +1509,106 @@ def _frequency_band_name(frequency_GHz):
 
 def _path_loss_790_60000_at_distance(frequency_GHz, p_percent, distance_km, dtm_km, dlm_km,
                                      latitude_deg, is_transmitter, dmin_val, horizon_elevation_deg=0.0,
-                                     horizon_distance_km=0.5, dc_km=0.0, N0_override=None):
+                                     horizon_distance_km=0.5, dc_km=0.0, N0_override=None,
+                                     *, apply_site_shielding=True):
     """
-    Calculates the predicted path loss at a specific distance for the
-    790 MHz - 60 GHz band (Annex 1 Section 3). Used for I/N checks.
-    
-    IMPORTANT FIX: The iterative statistical models (L5 ducting, L6 troposcatter) 
-    from Annex 1 are threshold functions designed ONLY to find the coordination 
-    contour. They produce physically nonsensical (extremely low) loss values 
-    when evaluated at arbitrary short distances (like border distances < dmin), 
-    which causes the I/N calculation to blow up (e.g., 200+ dB).
-    
-    For a specific point-to-point I/N check at an arbitrary distance, we 
-    use the standard Free Space Path Loss (FSPL) plus Gaseous Absorption 
-    (dry air + water vapour), which represents the actual physical attenuation 
-    at that distance.
+    Predicted basic transmission loss at a given distance for the 790 MHz - 60 GHz
+    band (Annex 1 Section 3), using the SAME model as the coordination contour
+    (run_mode1_790_60000).
+
+    The contour search stops at the first di where BOTH
+        L5(p) >= L3(p) = Lb(p) - A1      (Eq. 39a)
+        L6(p) >= L4(p) = Lb(p) - A2      (Eq. 42a)
+    hold (Eq. 32a). That is equivalent to defining the predicted loss at distance d as
+
+        Lpred(d) = min( L5(d) + A1 , L6(d) + A2 )
+
+    where
+        L5 = ducting / layer-reflection loss (Eq. 53),
+        L6 = tropospheric-scatter loss (Eq. 54),
+        A1 = 122.43 + 16.5*log10(f) + Ah - Ac    (Eq. 38; Ah = site shielding, Ac = coastal coupling),
+        A2 = 187.36 + 10*eps_h + Lf - 0.15*N0 - 10.1*(-log10(p/50))^0.7   (Eq. 41).
+
+    L5 and L6 alone are only the distance-dependent parts of the model; A1 and A2 are
+    the non-distance-dependent parts, and both are needed to get a loss in dB that is
+    comparable with Lb(p). The contour is the distance where Lpred(d) reaches Lb(p).
+
+    The per-iteration body is the same as in run_mode1_790_60000. The distance is NOT
+    clamped by dmin: below dmin the model is simply evaluated as is (callers warn).
+
+    Parameters
+    ----------
+    apply_site_shielding : bool (keyword-only, default True)
+        When False, Ah = 0 in A1. Use it when a DEM knife-edge diffraction loss is
+        added on top, so the terrain screening is not counted twice.
+    N0_override : float or None
+        Surface refractivity N0; None -> N0(latitude_deg).
+
+    Returns
+    -------
+    dict with L_path, L5_p, L6_p, A1, A2, Ah, Ac, L5_plus_A1, L6_plus_A2,
+    mechanism ("ducting" | "troposcatter") and beta.
     """
+    if distance_km is None or distance_km <= 0:
+        raise ValueError("distance_km must be > 0")
+
     f = frequency_GHz
-    d = distance_km
-    
-    # 1. Free Space Path Loss (FSPL)
-    # Standard formula: FSPL (dB) = 20*log10(d_km) + 20*log10(f_GHz) + 92.45
-    fspl = 20.0 * math.log10(d) + 20.0 * math.log10(f) + 92.45
-    
-    # 2. Gaseous Absorption (Annex 1, Eq. 33 & 34)
-    # Specific attenuation due to dry air
-    gamma_o = gamma_o_S3(f)
-    
-    # Specific attenuation due to water vapour 
-    # (Using standard sea-level density of 7.5 g/m^3 for the path)
-    gamma_w_val = gamma_w(f, 7.5)
-    
-    # Total gaseous loss over the distance
-    gas_loss = (gamma_o + gamma_w_val) * d
-    
-    # Total physical path loss
-    return fspl + gas_loss
+    di = float(distance_km)
+    eps_h = horizon_elevation_deg
+
+    # --- one-time setup (same as run_mode1_790_60000) ---
+    if apply_site_shielding:
+        Ah = site_shielding_Ah(eps_h, horizon_distance_km, f)["Ah"]
+    else:
+        Ah = 0.0
+
+    gamma_o_val = gamma_o_S3(f)
+    gamma_wt = gamma_w(f, 3.0)    # Eq. 35a
+    gamma_wdl = gamma_w(f, 7.5)   # Eq. 35b
+    gamma_wds = gamma_w(f, 10.0)  # Eq. 35c
+    gamma_d_val = gamma_d_S3(f)   # Eq. 36
+
+    Ac = coastal_coupling_Ac(dc_km)               # Eq. 37
+    A1 = min_loss_A1(f, Ah, Ac)                   # Eq. 38
+    N0_val = N0_override if N0_override is not None else N0(latitude_deg)
+    A2 = A2_S3(f, eps_h, N0_val, p_percent)       # Eq. 41
+
+    # --- per-distance body (same as the loop in run_mode1_790_60000) ---
+    tau = tau_S3(dlm_km)                          # Eq. 45
+    mu1 = mu1_S3(dlm_km, tau)                     # Eq. 46 (uses dlm = longest inland distance, NOT dtm)
+    sigma = sigma_S3(tau, di)                     # Eq. 47
+    mu2 = mu2_S3(di, sigma)                       # Eq. 48
+    mu4 = mu4_S3(latitude_deg, mu1)               # Eq. 49a/49b
+    beta = beta_e(latitude_deg) * mu1 * mu2 * mu4  # Eq. 50
+    if not (beta > 0):
+        raise ValueError("beta must be > 0 (got %r)" % (beta,))
+    Gamma1_val = Gamma1_S3(beta, di)              # Eq. 51
+    C2i = tau * correction_Ci(f, is_transmitter, latitude_deg, dmin_val, di)  # Eq. 52
+
+    gamma_g_val = gamma_g_S3(gamma_o_val, gamma_wdl, gamma_wds, dtm_km, di)   # Eq. 44
+    L5_p = L5_ducting(gamma_d_val, gamma_g_val, di, Gamma1_val, beta, p_percent, C2i)  # Eq. 53
+    L6_p = L6_troposcatter(di, gamma_o_val, gamma_wt, latitude_deg, C2i)       # Eq. 54
+
+    L5_plus_A1 = L5_p + A1
+    L6_plus_A2 = L6_p + A2
+    if L5_plus_A1 <= L6_plus_A2:
+        L_path, mechanism = L5_plus_A1, "ducting"
+    else:
+        L_path, mechanism = L6_plus_A2, "troposcatter"
+
+    return {
+        "L_path": L_path, "L5_p": L5_p, "L6_p": L6_p,
+        "A1": A1, "A2": A2, "Ah": Ah, "Ac": Ac,
+        "L5_plus_A1": L5_plus_A1, "L6_plus_A2": L6_plus_A2,
+        "mechanism": mechanism, "beta": beta,
+    }
 
 
 def calculate_blind_IN_ratio(Pt, Gt, Gx, Te, B, test_distance_km,
                              frequency_GHz, p_percent, zone, dtm_km, dlm_km,
                              is_transmitter, latitude_deg, dc_km=0.0,
-                             horizon_elevation_deg=0.0, horizon_distance_km=0.5):
+                             horizon_elevation_deg=0.0, horizon_distance_km=0.5,
+                             *, N0_override=None, apply_site_shielding=True):
     """
     "Blind" worst-case I/N check. Now dispatches to the correct frequency band model.
     """
@@ -1556,7 +1621,8 @@ def calculate_blind_IN_ratio(Pt, Gt, Gx, Te, B, test_distance_km,
 
     # 2. Path Loss (Dispatch by frequency)
     dmin_val = dmin(frequency_GHz, latitude_deg)
-    
+    extra = {}
+
     if 0.1 <= frequency_GHz < 0.79:
         if p_percent < 1.0 or p_percent > 50.0:
             raise ValueError("p_percent must be 1-50% for 100-790 MHz model.")
@@ -1567,11 +1633,14 @@ def calculate_blind_IN_ratio(Pt, Gt, Gx, Te, B, test_distance_km,
     elif 0.79 <= frequency_GHz < 60.0:
         if p_percent < 0.001 or p_percent > 50.0:
             raise ValueError("p_percent must be 0.001-50% for 790 MHz-60 GHz model.")
-        L_path_dB = _path_loss_790_60000_at_distance(
+        s3 = _path_loss_790_60000_at_distance(
             frequency_GHz, p_percent, test_distance_km, dtm_km, dlm_km,
             latitude_deg, is_transmitter, dmin_val, horizon_elevation_deg,
-            horizon_distance_km, dc_km
+            horizon_distance_km, dc_km, N0_override,
+            apply_site_shielding=apply_site_shielding
         )
+        L_path_dB = s3["L_path"]
+        extra = {k: s3[k] for k in ("L5_p", "L6_p", "A1", "A2", "Ah", "mechanism")}
         
     elif 60.0 <= frequency_GHz <= 105.0:
         gamma_gm_val = gamma_gm_S4(frequency_GHz)
@@ -1583,15 +1652,18 @@ def calculate_blind_IN_ratio(Pt, Gt, Gx, Te, B, test_distance_km,
     I_dBW = Pt + Gt + Gx - L_path_dB
     IN_ratio_dB = I_dBW - N_dBW
     
-    return {
-        "N_dBW": N_dBW, "I_dBW": I_dBW, "IN_ratio_dB": IN_ratio_dB, 
+    result = {
+        "N_dBW": N_dBW, "I_dBW": I_dBW, "IN_ratio_dB": IN_ratio_dB,
         "L_path_dB": L_path_dB, "dmin_km": dmin_val
     }
+    result.update(extra)
+    return result
 
 def calculate_IN_at_distance(Pt, Gt_dBi, Gx_dBi, Te_K, B_Hz, distance_km,
                              frequency_GHz, p_percent, zone, dtm_km, dlm_km,
                              is_transmitter, latitude_deg, dc_km=0.0,
-                             horizon_elevation_deg=0.0, horizon_distance_km=0.5):
+                             horizon_elevation_deg=0.0, horizon_distance_km=0.5,
+                             *, N0_override=None, apply_site_shielding=True):
     """
     I/N at an ARBITRARY distance (e.g., border distance). 
     Now dispatches to the correct frequency band model.
@@ -1609,6 +1681,7 @@ def calculate_IN_at_distance(Pt, Gt_dBi, Gx_dBi, Te_K, B_Hz, distance_km,
     N_dBW = 10.0 * math.log10(k * Te_K * B_Hz)
 
     # 2. Path Loss (Dispatch by frequency)
+    extra = {}
     if 0.1 <= frequency_GHz < 0.79:
         if p_percent < 1.0 or p_percent > 50.0:
             raise ValueError("p_percent must be 1-50% for 100-790 MHz model.")
@@ -1619,11 +1692,14 @@ def calculate_IN_at_distance(Pt, Gt_dBi, Gx_dBi, Te_K, B_Hz, distance_km,
     elif 0.79 <= frequency_GHz < 60.0:
         if p_percent < 0.001 or p_percent > 50.0:
             raise ValueError("p_percent must be 0.001-50% for 790 MHz-60 GHz model.")
-        L_path_dB = _path_loss_790_60000_at_distance(
+        s3 = _path_loss_790_60000_at_distance(
             frequency_GHz, p_percent, distance_km, dtm_km, dlm_km,
             latitude_deg, is_transmitter, dmin_val, horizon_elevation_deg,
-            horizon_distance_km, dc_km
+            horizon_distance_km, dc_km, N0_override,
+            apply_site_shielding=apply_site_shielding
         )
+        L_path_dB = s3["L_path"]
+        extra = {k: s3[k] for k in ("L5_p", "L6_p", "A1", "A2", "Ah", "mechanism")}
         
     elif 60.0 <= frequency_GHz <= 105.0:
         gamma_gm_val = gamma_gm_S4(frequency_GHz)
@@ -1635,10 +1711,12 @@ def calculate_IN_at_distance(Pt, Gt_dBi, Gx_dBi, Te_K, B_Hz, distance_km,
     I_dBW = Pt + Gt_dBi + Gx_dBi - L_path_dB
     IN_ratio_dB = I_dBW - N_dBW
     
-    return {
-        "N_dBW": N_dBW, "I_dBW": I_dBW, "IN_ratio_dB": IN_ratio_dB, 
+    result = {
+        "N_dBW": N_dBW, "I_dBW": I_dBW, "IN_ratio_dB": IN_ratio_dB,
         "L_path_dB": L_path_dB, "dmin_km": dmin_val, "warnings": warnings
     }
+    result.update(extra)
+    return result
 
 
 
@@ -1987,23 +2065,46 @@ def additional_attenuation_Gamma(k_val, alpha_val, R_val):
     return 6.31e-3 * k_val * (R_val ** (alpha_val + 0.5)) * (10.0 ** -0.1)
 
 
-def rain_height_hR(latitude_deg):
+def _in_eq74_region(latitude_deg, longitude_deg):
+    """True when the location falls in the Eq. 74 region of AP7 Annex 2:
+    "North America and Europe west of 60 deg E".
+
+    [TIER B - the ITU text names regions, not coordinates, so this is a
+    coarse box. VERIFY the boundary for stations near it.]
+      * North America : lon -170 ... -50, lat >= 0
+      * Europe        : lon  -30 ...  60 (east), lat >= 35
+    Baku (about 40.4 N, 49.9 E) falls in the Europe box.
+    """
+    if longitude_deg is None or latitude_deg is None:
+        return False
+    lat, lon = float(latitude_deg), float(longitude_deg)
+    lon = ((lon + 180.0) % 360.0) - 180.0          # normalise to -180..180
+    if -170.0 <= lon <= -50.0 and lat >= 0.0:
+        return True
+    if -30.0 <= lon < 60.0 and lat >= 35.0:
+        return True
+    return False
+
+
+def rain_height_hR(latitude_deg, longitude_deg=None):
     """Eq. 74-75: rain height above ground hR (km).
 
-    Eq. 74 (North America and Europe west of 60 deg E) is not selectable
-    from --latitude_deg alone (it also depends on longitude/region), so
-    per the Annex 2 text this module applies Eq. 75a-75e ("for all other
-    areas of the world") uniformly, branched only on latitude - callers in
-    the North-America/Europe-west-of-60E region should be aware Eq. 74 is
-    not separately selected here.
+    Eq. 74 - North America and Europe west of 60 deg E (needs longitude):
+        hR = 5.1 - 2.15 * log10(1 + 10^((zeta - 27)/25))
+    [TIER B - recalled from AP7 Annex 2 / former AP28, not read from the
+    damaged source. VERIFY against the official text.]
 
-        23 < zeta <= 70 (N hemisphere):  hR = 5 - 0.075*(zeta - 23)   (75a)
+    Eq. 75 - all other areas of the world (also used when longitude_deg is
+    not supplied, which is the previous behaviour):
+        23 < zeta <= 90 (N hemisphere):  hR = 5 - 0.075*(zeta - 23)   (75a)
         0 <= zeta <= 23  (N hemisphere): hR = 5                       (75b)
         -21 <= zeta <= 0 (S hemisphere): hR = 5                       (75c)
         -71 <= zeta < -21 (S hemisphere): hR = 5 + 0.1*(zeta + 21)    (75d)
         zeta < -71 (S hemisphere):       hR = 0                       (75e)
     """
     z = latitude_deg
+    if _in_eq74_region(latitude_deg, longitude_deg):
+        return max(0.0, 5.1 - 2.15 * math.log10(1.0 + 10.0 ** ((z - 27.0) / 25.0)))
     if 23.0 < z <= 90.0:
         return 5.0 - 0.075 * (z - 23.0)
     elif 0.0 <= z <= 23.0:
@@ -2016,7 +2117,7 @@ def rain_height_hR(latitude_deg):
         return 0.0
 
 
-def dmax2(latitude_deg):
+def dmax2(latitude_deg, longitude_deg=None):
     """§2: maximum calculation distance for propagation mode (2), dmax2
     (km), latitude-dependent via the rain height hR (Eq. 74-75).
 
@@ -2026,8 +2127,9 @@ def dmax2(latitude_deg):
     is the standard AP7 Annex 2 §2 formula:
 
         dmax2 = sqrt(17000 * hR)   km
+    [TIER B - VERIFY]
     """
-    hR = rain_height_hR(latitude_deg)
+    hR = rain_height_hR(latitude_deg, longitude_deg)
     return math.sqrt(17000.0 * max(hR, 0.0))
 
 
@@ -2126,15 +2228,15 @@ def run_lookup_rain_zone(latitude_deg, longitude_deg, rain_zone):
     z = (rain_zone or "").upper()
     if z not in _TABLE_4_R_PC:
         raise ValueError("rain_zone must be one of %s" % (RAIN_ZONES,))
-    hR = rain_height_hR(latitude_deg)
-    dx2 = dmax2(latitude_deg)
+    hR = rain_height_hR(latitude_deg, longitude_deg)
+    dx2 = dmax2(latitude_deg, longitude_deg)
     R03, pc = _TABLE_4_R_PC[z]
     return {
         "hR": hR,
         "dmax2": dx2,
         "R_0.3pct": R03,
         "pc": pc,
-        "longitude_deg": longitude_deg,  # echoed; not used by hR/dmax2 (see rain_height_hR note)
+        "longitude_deg": longitude_deg,  # used to select Eq. 74 vs Eq. 75 (see rain_height_hR)
     }
 
 
@@ -2201,8 +2303,8 @@ def run_lookup_rain_zone_auto(latitude_deg, longitude_deg, txt_path=None):
     )
     
     zone = _rz.get_rain_zone_from_r001(r001)
-    hR = rain_height_hR(latitude_deg)
-    dx2 = dmax2(latitude_deg)
+    hR = rain_height_hR(latitude_deg, longitude_deg)
+    dx2 = dmax2(latitude_deg, longitude_deg)
     
     # Get R(0.3%) and pc from Table 4 for the detected zone
     R03, pc = _TABLE_4_R_PC.get(zone, (7.0, 5.0))  # default to Zone K
@@ -2244,8 +2346,8 @@ def run_mode2(Pt, Pr_p, frequency_GHz, p_percent, rain_zone, latitude_deg, longi
     cv = effective_scatter_transfer_cv(gamma_R_val, ds)             # Eq. 72
     Gamma_val = additional_attenuation_Gamma(k_val, alpha_val, R_val)  # Eq. 73
 
-    hR = rain_height_hR(latitude_deg)                               # Eq. 74-75
-    dmax2_val = dmax2(latitude_deg)
+    hR = rain_height_hR(latitude_deg, longitude_deg)               # Eq. 74-75
+    dmax2_val = dmax2(latitude_deg, longitude_deg)
 
     gamma_wr_val = water_vapour_gamma_wr(frequency_GHz)             # Eq. 76
     gamma_o_val = gamma_o_S3(frequency_GHz)                         # Eq. 33, reused
@@ -2319,6 +2421,110 @@ def run_mode2(Pt, Pr_p, frequency_GHz, p_percent, rain_zone, latitude_deg, longi
         "dr_km": dr_km,
         "delta_d_km": delta_d,
     }
+
+
+# ---------------------------------------------------------------------------
+# ITU-R P.526-16 S3.2 / S3.1.1 - Spherical-Earth diffraction (diagnostic only)
+#
+# ADDITIVE DIAGNOSTIC. This is NOT part of the AP7 regulatory contour: nothing in
+# run_mode1_*, L5_ducting, L6_troposcatter or run_mode2 calls it, and it does not
+# change any required distance. It reports how much a smooth spherical Earth alone
+# would attenuate a path (no troposcatter, no ducting), so it is an upper bound on
+# the curvature loss, not a prediction of the real basic transmission loss.
+# ---------------------------------------------------------------------------
+
+# Default ground constants for the lower limit of G(Y) (P.526 S3.1.1.1 "K" factor).
+# Average ground: eps_r = 22, sigma = 0.003 S/m. Only used to floor G(Y) for very
+# low antennas (e.g. a 0 m far-end reference height), never for tall ones.
+_SPH_DEFAULT_EPS_R = 22.0
+_SPH_DEFAULT_SIGMA_S_PER_M = 0.003
+_SPH_GRAZING_LOSS_DB = 6.0   # knife-edge-like loss at exactly grazing incidence
+
+
+def _sph_height_gain_G(B, K):
+    """P.526 height-gain term G(Y) (dB) for B = beta*Y, floored at 2 + 20*log10(K)."""
+    if B > 2.0:
+        g = 17.6 * math.sqrt(B - 1.1) - 5.0 * math.log10(B - 1.1) - 8.0   # Eq. 18a
+    elif B > 0.0:
+        g = 20.0 * math.log10(B + 0.1 * B ** 3)                           # Eq. 18b
+    else:
+        g = float("-inf")
+    return max(g, 2.0 + 20.0 * math.log10(K))                             # lower limit
+
+
+def calculate_spherical_earth_diffraction(distance_km, frequency_ghz, h1_m, h2_m,
+                                          k_factor=4.0 / 3.0, d1_km=None,
+                                          eps_r=_SPH_DEFAULT_EPS_R,
+                                          sigma_s_per_m=_SPH_DEFAULT_SIGMA_S_PER_M):
+    """ITU-R P.526-16 S3.2 spherical-Earth diffraction loss (dB), diagnostic only.
+
+    Parameters (practical units): distance_km (km), frequency_ghz (GHz),
+    h1_m / h2_m antenna heights above the smooth sphere (m), k_factor effective
+    Earth radius factor (default 4/3). d1_km is only used for the sub-horizon
+    clearance check (default: path midpoint). eps_r / sigma_s_per_m only feed the
+    lower limit of G(Y).
+
+    Returns {"loss_db": float, "d_los_km": float, "is_beyond_horizon": bool}.
+
+    Beyond the marginal LoS distance (P.526 S3.1.1 residue series, beta = 1):
+        X  = 2.188  * f^(1/3) * a_e^(-2/3) * d        (Eq. 14a)
+        Y  = 9.575e-3 * f^(2/3) * a_e^(-1/3) * h      (Eq. 15a)
+        F(X) = 11 + 10 log X - 17.6 X          for X >= 1.6   (Eq. 17a)
+        F(X) = -20 log X - 5.6488 X^1.425      for X <  1.6   (Eq. 17b)
+        G(Y) = 17.6 sqrt(B-1.1) - 5 log(B-1.1) - 8   for B > 2 (Eq. 18a)
+        G(Y) = 20 log(B + 0.1 B^3)                   for B <= 2 (Eq. 18b)
+        E_rel = F(X) + G(Y1) + G(Y2);  loss = -E_rel  (floored at 0 dB)
+    with f in MHz and a_e in km.
+    """
+    if distance_km is None or distance_km <= 0:
+        raise ValueError("distance_km must be > 0")
+    if frequency_ghz is None or frequency_ghz <= 0:
+        raise ValueError("frequency_ghz must be > 0")
+    if k_factor <= 0:
+        raise ValueError("k_factor must be > 0")
+
+    h1 = max(float(h1_m or 0.0), 0.0)
+    h2 = max(float(h2_m or 0.0), 0.0)
+    d = float(distance_km)
+
+    a_e = k_factor * 6371.0                                                # km
+    # Eq. 21 (practical units). 4.12 is the k = 4/3 value; scale for other k.
+    d_los = 4.12 * math.sqrt(k_factor / (4.0 / 3.0)) * (math.sqrt(h1) + math.sqrt(h2))
+
+    if d >= d_los:
+        beta = 1.0                                   # horizontal pol. / high elevation
+        f_mhz = frequency_ghz * 1000.0
+
+        X = 2.188 * beta * (f_mhz ** (1.0 / 3.0)) * (a_e ** (-2.0 / 3.0)) * d
+        Y1 = 9.575e-3 * beta * (f_mhz ** (2.0 / 3.0)) * (a_e ** (-1.0 / 3.0)) * h1
+        Y2 = 9.575e-3 * beta * (f_mhz ** (2.0 / 3.0)) * (a_e ** (-1.0 / 3.0)) * h2
+
+        if X >= 1.6:
+            F_X = 11.0 + 10.0 * math.log10(X) - 17.6 * X                    # Eq. 17a
+        else:
+            F_X = -20.0 * math.log10(X) - 5.6488 * (X ** 1.425)             # Eq. 17b
+
+        # Lower limit of G(Y): K for horizontal polarisation (P.526 S3.1.1.1)
+        K = 0.36 * (a_e * f_mhz) ** (-1.0 / 3.0) * (
+            (eps_r - 1.0) ** 2 + (18000.0 * sigma_s_per_m / f_mhz) ** 2) ** (-0.25)
+
+        G1 = _sph_height_gain_G(beta * Y1, K)
+        G2 = _sph_height_gain_G(beta * Y2, K)
+
+        e_rel = F_X + G1 + G2                                               # Eq. 13
+        loss = max(0.0, -e_rel)
+        return {"loss_db": float(loss), "d_los_km": float(d_los), "is_beyond_horizon": True}
+
+    # --- Inside the marginal LoS distance: simple clearance check ---
+    if d1_km is None:
+        d1_km = d / 2.0
+    d1_km = min(max(float(d1_km), 0.0), d)
+    bulge_m = (d1_km * (d - d1_km)) / (12.75 * k_factor)
+    h_los = h1 + (h2 - h1) * (d1_km / d)
+    clearance = h_los - bulge_m
+    loss = 0.0 if clearance > 0.0 else _SPH_GRAZING_LOSS_DB
+    return {"loss_db": float(loss), "d_los_km": float(d_los), "is_beyond_horizon": False}
+
 
 
 # ---------------------------------------------------------------------------

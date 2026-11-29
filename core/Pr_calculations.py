@@ -23,7 +23,7 @@ remains user-editable before the final Pr(p) calculation.
 import argparse
 import math
 
-K_BOLTZMANN = 1.38e-23  # J/K
+K_BOLTZMANN = 1.380649e-23  # J/K (CODATA; same value as propagation_calculator.calculate_IN_ratio, so Pr(p) and N agree exactly)
 NL_DEFAULT = 1.0        # dB, "assumed NL = 1 dB for fixed-satellite links" absent other data
 
 

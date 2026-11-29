@@ -9,7 +9,9 @@ Public entry points
       2. Calculate from station specs: the Gr calculator (Eq. 84-97, shared with Step 1's Gt
          calculator) and the Pr(p) calculator (Rec. ITU-R S.1430 Eq. 3,
          ``core.Pr_calculations``).
-      3. Fully automatic from the receive frequency of an imported ITU .mdb station (Table 8).
+      3. From a beam of an imported ITU .mdb station, chosen by the user: the beam's emi_rcp
+         (R / E) selects Table 8 / Table 7, and the beam's own frequency, Gmax, D and noise
+         temperature seed the Gr / Pr(p) calculators.
 
 ``step4_form(state, on_cleared=None)``
     Lb(p) = Pt + Gt + Gr - Pr(p), plus the "Clear all" button.
@@ -20,7 +22,7 @@ State used
                             prd_result, lb_p)
     * band selection     -> ``state.step3`` (selected_band, selected_freq, band_freq_map)
     * lookup scratch     -> ``state.victim_lookup`` (rows, freq, gr_calculated, pr_calculated)
-    * ITU import         -> ``state.itu_import`` (freqs, victim_freq_ghz)
+    * ITU import         -> ``state.itu_import`` (all_frequencies, victim_beam_key, victim_freq_ghz)
     * remembered fields  -> ``state.get_draft / put_draft`` ("s3_*" and "prd_*" keys)
 
 Nothing in ``core/`` is modified; it is only imported.
@@ -31,7 +33,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from nicegui import ui
 
-from core import Pr_calculations, tables_data
+from core import Pr_calculations, itu_import, tables_data, victim_modulation
 from ui.left_pane import (
     _draft,
     _drafted_number,
@@ -40,6 +42,7 @@ from ui.left_pane import (
     _readonly_field,
     _section_title,
     _status,
+    _autofill_antenna_defaults,
     open_gain_calculator,
 )
 from ui.state import AppState
@@ -50,7 +53,7 @@ from ui.state import AppState
 METHODS = {
     "lookup": "Auto-lookup from ITU tables (Tables 7/8/9)",
     "calc": "Calculate from station specs",
-    "itu": "Use frequencies from imported ITU MDB file",
+    "itu": "Choose a beam of the imported ITU MDB station",
 }
 TABLE_CHOICES = {
     "7": "Table 7 (transmitting ES)",
@@ -128,164 +131,240 @@ def _remember_band(state: AppState, band: Optional[str], freq: Optional[float]) 
 
 
 def _save_victim(state: AppState, gr: float, pr: float, te: Optional[float],
-                 b: Optional[float], source: str) -> None:
+                 b: Optional[float], source: str, modulation: Optional[str] = None) -> None:
     """Commit Gr / Pr(p) (+ Te, B for the I/N steps) to ``state.wizard_results``."""
     wr = state.wizard_results
     wr.gr, wr.pr_p = gr, pr
     wr.final_te, wr.final_b = te, b
     wr.gr_pr_source = source
+    wr.victim_modulation = modulation
     wr.lb_p = None  # derived: Step 4 recomputes it
 
 
 # ===========================================================================
-# Method 3 - fully automatic from the imported ITU .mdb station
+# Method 3 - victim beam chosen by the user from the imported ITU .mdb station
 # ===========================================================================
-def _itu_receive_freqs(state: AppState) -> List[Dict[str, Any]]:
-    freqs = state.itu_import.freqs or {}
-    return list(freqs.get("receive") or [])
+# The beam's emi_rcp (grp table) decides which ITU table describes the victim:
+#   'R' (receive)  -> Table 8 (receiving ES);  'E' (transmit) -> Table 7 (transmitting ES);
+# Table 9 (bidirectional) is the only fallback, for either direction.
+_TABLES_BY_DIRECTION = {
+    "R": [("8", "Table 8 (receiving ES)"), ("9", "Table 9 (bidirectional ES)")],
+    "E": [("7", "Table 7 (transmitting ES)"), ("9", "Table 9 (bidirectional ES)")],
+}
+_DIR_WORD = {"R": "Receive (R)", "E": "Transmit (E)"}
+_SOURCE_NOTE = {"emi_rcp": "from emi_rcp", "e_ant": "from e_ant",
+                "heuristic": "guessed from the frequency - please verify",
+                "unknown": "not in the file"}
 
 
-def _itu_sig(state: AppState) -> Optional[str]:
-    rx = _itu_receive_freqs(state)
-    if not rx:
-        return None
-    return f"{(state.itu_import.freqs or {}).get('label')}|{rx[0].get('freq_center_ghz')}"
+def _itu_beams(state: AppState) -> List[Dict[str, Any]]:
+    return itu_import.list_beams(state.itu_import.all_frequencies)
 
 
-# def _auto_itu(state: AppState) -> bool:
-#     """Pick the first receive (R) frequency of the imported station, query Table 8 for it and
-#     save the best row. Notifies the outcome. Returns True if Gr / Pr(p) were saved."""
-#     rx = _itu_receive_freqs(state)
-#     if not rx:
-#         ui.notify("No receive (emi_rcp = R) frequency in the imported ITU file — use one of the "
-#                   "other methods.", type="warning", multi_line=True)
-#         return False
-
-#     state.put_draft("s3_itu_sig", _itu_sig(state))  # set first: a failure must not retry on every render
-#     freq = float(rx[0]["freq_center_ghz"])
-#     try:
-#         rows = tables_data.get_victim_parameters("8", freq)
-#     except Exception as ex:  # noqa: BLE001 - e.g. workbook missing
-#         ui.notify(f"Could not query Table 8: {ex}", type="negative", multi_line=True)
-#         return False
-
-#     state.victim_lookup.rows = rows
-#     usable = [r for r in rows
-#               if _row_values("8", r)["gr"] is not None and _row_values("8", r)["pr"] is not None]
-#     if not usable:
-#         ui.notify(f"No Table 8 row at {freq:.4f} GHz has both Gr and Pr(p). Use the Auto-lookup "
-#                   "method to pick a band manually, or calculate them.",
-#                   type="warning", multi_line=True)
-#         return False
-
-#     # This tool only supports GSO, so prefer a GSO row; otherwise the first usable one.
-#     best = min(usable, key=lambda r: 0 if str(r.get("Orbit")).strip().lower() == "gso" else 1)
-#     v = _row_values("8", best)
-#     band = best.get("Frequency Band")
-#     _save_victim(state, v["gr"], v["pr"], v["te"], v["b"],
-#                  f"(ITU Table {best.get('Table') or '8'}, {band}, receive frequency "
-#                  f"{freq:.4f} GHz from the imported ITU file)")
-#     _remember_band(state, band, freq)
-#     state.itu_import.victim_freq_ghz = freq
-
-#     ui.notify(f"Victim parameters set from Table {best.get('Table') or '8'} at {freq:.4f} GHz: "
-#               f"Gr = {v['gr']:.4f} dBi, Pr(p) = {v['pr']:.4f} dBW.", type="positive", multi_line=True)
-#     if len(usable) > 1:
-#         ui.notify(f"{len(usable)} Table 8 rows match {freq:.4f} GHz; the best one (GSO first) was "
-#                   "used. Use “Auto-lookup” to choose a different row.", type="info",
-#                   multi_line=True, timeout=8000)
-#     return True
+def _chosen_beam(state: AppState) -> Optional[Dict[str, Any]]:
+    key = state.itu_import.victim_beam_key
+    return next((b for b in _itu_beams(state) if b["key"] == key), None) if key else None
 
 
+def _chosen_group(state: AppState, beam: Dict[str, Any]) -> Dict[str, Any]:
+    """Frequency group of ``beam`` the user picked (the first one by default)."""
+    idx = state.itu_import.victim_group_index
+    return next((g for g in beam["groups"] if g.get("index") == idx), beam["groups"][0])
 
-def _auto_itu(state: AppState) -> bool:
-    """Pick the first receive (R) frequency of the imported station, query ITU tables for it and
-    save the best row. Tries Table 8 first, then falls back to Table 7 and 9.
-    Returns True if Gr / Pr(p) were saved."""
-    rx = _itu_receive_freqs(state)
-    if not rx:
-        ui.notify("No receive (emi_rcp = R) frequency in the imported ITU file — use one of the "
-                  "other methods.", type="warning", multi_line=True)
-        return False
-    
-    state.put_draft("s3_itu_sig", _itu_sig(state))
-    freq = float(rx[0]["freq_center_ghz"])
-    
-    # Fallback search: Try Table 8 (Receiving ES), then Table 7 (Transmitting ES), then Table 9.
-    # 14.78 GHz is an uplink frequency, so it won't be in Table 8 (downlink), but will be in Table 7.
-    tables_to_try = [
-        ("8", "Receiving Earth Station (Table 8)"), 
-        ("7", "Transmitting Earth Station (Table 7)"),
-        ("9", "Bidirectional ES (Table 9)")
-    ]
-    
-    rows = []
-    used_table_alias = None
-    used_table_label = None
-    
-    for alias, label in tables_to_try:
-        try:
-            rows = tables_data.get_victim_parameters(alias, freq)
-            if rows:
-                used_table_alias = alias
-                used_table_label = label
-                break
-        except Exception:
-            continue
-            
-    if not rows:
-        ui.notify(f"No ITU table row found at {freq:.4f} GHz in Tables 7, 8, or 9. Use the "
-                  "Auto-lookup method to pick a band manually, or calculate them.",
-                  type="warning", multi_line=True)
-        return False
-        
-    usable = [r for r in rows
-              if _row_values(used_table_alias, r)["gr"] is not None and _row_values(used_table_alias, r)["pr"] is not None]
-              
-    if not usable:
-        ui.notify(f"Found rows for {freq:.4f} GHz in {used_table_label}, but none have both Gr and Pr(p). "
-                  "Use the Auto-lookup method to pick a band manually, or calculate them.",
-                  type="warning", multi_line=True)
-        return False
-        
-    # Prefer GSO rows
-    best = min(usable, key=lambda r: 0 if str(r.get("Orbit")).strip().lower() == "gso" else 1)
-    v = _row_values(used_table_alias, best)
-    band = best.get("Frequency Band")
-    
-    _save_victim(state, v["gr"], v["pr"], v["te"], v["b"],
-                 f"(ITU {used_table_label}, {band}, frequency {freq:.4f} GHz from the imported ITU file)")
-    _remember_band(state, band, freq)
+
+def _beam_direction(state: AppState, beam: Dict[str, Any]) -> Optional[str]:
+    """'R' / 'E': the beam's emi_rcp, or the user's choice when the file has none."""
+    return beam["direction"] or state.itu_import.victim_beam_direction
+
+
+def _seed_victim_calculators(state: AppState, beam: Dict[str, Any], group: Dict[str, Any]) -> None:
+    """Hand the chosen beam's own data (frequency, Gmax, D, noise temperature) to the Gr and
+    Pr(p) calculators, so they never run on another beam's numbers."""
+    freq = float(group["freq_center_ghz"])
     state.itu_import.victim_freq_ghz = freq
-    
-    ui.notify(f"✅ Victim parameters set from {used_table_label} at {freq:.4f} GHz: "
-              f"Gr = {v['gr']:.4f} dBi, Pr(p) = {v['pr']:.4f} dBW.", type="positive", multi_line=True)
+    state.put_draft("vd_freq_hint2", freq)
+    state.put_draft("prd_freq", freq)
+    noise = group.get("noise_t") or beam.get("noise_t")
+    state.put_draft("prd_Te", float(noise) if noise else Pr_calculations.lookup_te(freq))
+
+    state.step1.reset_gain_results("gw_Gr")
+    state.victim_lookup.gr_calculated = None
+    state.victim_lookup.pr_calculated = None
+    gmax = group.get("ant_gain_dbi") or beam.get("ant_gain_dbi")
+    diam = group.get("ant_diam_m") or beam.get("ant_diam_m")
+    state.put_draft("gw_Gr_gmax", float(gmax) if gmax else 0.0)
+    state.put_draft("gw_Gr_D", float(diam) if diam and diam > 0 else 0.0)
+    state.put_draft("gw_Gr_dl", 0.0)
+    state.put_draft("gw_Gr_lambda", 0.0)
+    _autofill_antenna_defaults(state, "gw_Gr", freq)
+
+
+def _apply_beam(state: AppState) -> bool:
+    """Look up Gr / Pr(p) for the chosen beam in the table that matches its direction and save
+    the best row. Returns True when Gr / Pr(p) were saved."""
+    beam = _chosen_beam(state)
+    if beam is None:
+        ui.notify("Choose a beam first.", type="warning")
+        return False
+    direction = _beam_direction(state, beam)
+    if direction not in _TABLES_BY_DIRECTION:
+        ui.notify("This beam has no emi_rcp direction in the file - choose Receive or Transmit "
+                  "for it first.", type="warning", multi_line=True)
+        return False
+
+    group = _chosen_group(state, beam)
+    _seed_victim_calculators(state, beam, group)
+    freq = float(group["freq_center_ghz"])
+    state.itu_import.victim_beam_direction = direction
+
+    rows, alias, label = [], None, None
+    for a, lbl in _TABLES_BY_DIRECTION[direction]:
+        try:
+            rows = tables_data.get_victim_parameters(a, freq)
+        except Exception:  # noqa: BLE001 - e.g. workbook missing
+            rows = []
+        usable = [r for r in rows
+                  if _row_values(a, r)["gr"] is not None and _row_values(a, r)["pr"] is not None]
+        if usable:
+            alias, label, rows = a, lbl, usable
+            break
+    if alias is None:
+        ui.notify(f"No usable row (with both Gr and Pr(p)) for the {_DIR_WORD[direction]} beam "
+                  f"'{beam['label']}' at {freq:.4f} GHz in "
+                  f"{' or '.join(l for _a, l in _TABLES_BY_DIRECTION[direction])}. Use the Auto-lookup "
+                  "method to pick a band manually, or calculate Gr and Pr(p).",
+                  type="warning", multi_line=True)
+        return False
+
+    state.victim_lookup.rows = rows
+    # GSO first (this tool only supports GSO); between A and N rows: the user's choice
+    # (A / N / WORST). WORST = largest Gr - Pr(p). Gr, Pr(p), Te and B always come from ONE row.
+    best, minfo = victim_modulation.pick_row(
+        rows, lambda r: _row_values(alias, r), state.step3.victim_modulation)
+    if best is None:
+        ui.notify(f"No usable {state.step3.victim_modulation} row for beam '{beam['label']}' at "
+                  f"{freq:.4f} GHz ({minfo.get('note') or 'no row'}). Choose another modulation.",
+                  type="warning", multi_line=True)
+        return False
+    v = _row_values(alias, best)
+    band = best.get("Frequency Band")
+    mod = minfo["modulation"]
+    mod_txt = ""
+    if mod:
+        mod_txt = f", modulation {mod}" + (" (worst case)" if minfo["requested"] == "WORST" else "")
+    _save_victim(state, v["gr"], v["pr"], v["te"], v["b"],
+                 f"(ITU {label}, {band}{mod_txt}, beam {beam['label']}, {freq:.4f} GHz)", mod)
+    _remember_band(state, band, freq)
+    ui.notify(f"✅ {beam['label']} @ {freq:.4f} GHz → {label}{mod_txt}: Gr = {v['gr']:.4f} dBi, "
+              f"Pr(p) = {v['pr']:.4f} dBW.", type="positive", multi_line=True)
+    if minfo.get("note"):
+        ui.notify(minfo["note"], type="warning", multi_line=True, timeout=8000)
+    if len(rows) > 1 and not mod:
+        ui.notify(f"{len(rows)} rows match; the best one (GSO first) was used. Use “Auto-lookup” "
+                  "to choose a different row.", type="info", multi_line=True, timeout=8000)
     return True
 
 
+def _modulation_chooser(state: AppState, on_change: Callable[[], None]) -> None:
+    """A / N / Worst-case toggle. Shown only when the matching table rows really contain separate
+    A and N value sets (rows marked "A and N" or without a modulation need no choice)."""
+    rows = state.victim_lookup.rows or []
+    if len(victim_modulation.available_modulations(rows)) < 2:
+        return
+    ui.label("This band has different values for analogue (A) and digital (N) systems. Choose "
+             "which one the victim uses, or the worst case (largest Gr − Pr(p), i.e. the largest "
+             "coordination distance).").classes("text-caption text-grey-7")
+
+    def _set(e) -> None:
+        state.step3.victim_modulation = e.value
+        on_change()
+
+    ui.toggle({"A": "A (analogue)", "N": "N (digital)", "WORST": "Worst case"},
+              value=state.step3.victim_modulation, on_change=_set).props("no-caps dense")
+    for m in ("A", "N"):   # side-by-side preview of what each option would give
+        r = next((x for x in rows if victim_modulation.mod_tokens(x.get("Modulation")) == {m}), None)
+        if r is None:
+            continue
+        v = _row_values(str(r.get("Table") or "8")[:1], r)
+        ui.label(f"{m}: Gr {_cell(v['gr'])} dBi · Pr(p) {_cell(v['pr'])} dBW · "
+                 f"Te {_cell(v['te'], '{:g}')} K · B {_cell(v['b'], '{:g}')} Hz").classes("text-caption")
+
+
 def _itu_panel(state: AppState) -> None:
-    rx = _itu_receive_freqs(state)
-    if not rx:
-        ui.label("No ITU .mdb station with a receive frequency has been imported. Import one in the "
-                 "section above, or use another method.").classes("text-warning")
+    beams = _itu_beams(state)
+    if not beams:
+        ui.label("No ITU .mdb station with frequency groups / beams has been imported. Import one "
+                 "in the section above, or use another method.").classes("text-warning")
         return
 
-    # Automatic: run once per imported station / receive frequency (not on every re-render).
-    sig = _itu_sig(state)
-    if sig and state.get_draft("s3_itu_sig") != sig:
-        _auto_itu(state)
+    ui.label(f"Station: {(state.itu_import.freqs or {}).get('label', 'imported station')}") \
+        .classes("text-caption text-grey-7")
+    ui.label("Choose the beam the victim station works over. Its emi_rcp decides the table: "
+             "Receive (R) → Table 8, Transmit (E) → Table 7.").classes("text-caption text-grey-7")
 
-    label = (state.itu_import.freqs or {}).get("label", "imported station")
-    ui.label(f"Station: {label}").classes("text-caption text-grey-7")
-    ui.label(f"Receive frequency used: {float(rx[0]['freq_center_ghz']):.4f} GHz"
-             + (f" (first of {len(rx)})" if len(rx) > 1 else "")
-             + " → Table 8 lookup.").classes("text-caption text-grey-7")
+    current = _chosen_beam(state)
 
-    def reapply() -> None:
-        _auto_itu(state)
+    def _on_beam(e) -> None:
+        ii = state.itu_import
+        ii.victim_beam_key, ii.victim_group_index, ii.victim_beam_direction = e.value, None, None
+        state.wizard_results.gr = state.wizard_results.pr_p = None  # old beam's values are void
+        _apply_beam(state)
         step3_form.refresh()
 
-    ui.button("Re-apply from ITU file", icon="refresh", on_click=reapply).props("outline no-caps")
+    ui.select({b["key"]: b["label"] for b in beams}, value=current["key"] if current else None,
+              label="Victim beam", on_change=_on_beam).props("dense outlined").classes("w-full")
+
+    if current is None:
+        ui.label("No beam chosen yet - Gr and Pr(p) stay undetermined until you pick one.") \
+            .classes("text-caption text-warning")
+        return
+
+    # Direction (emi_rcp) - asked only when the file does not say.
+    if current["direction"] is None:
+        def _on_dir(e) -> None:
+            state.itu_import.victim_beam_direction = e.value
+            _apply_beam(state)
+            step3_form.refresh()
+        ui.select({"R": "Receive (R) → Table 8", "E": "Transmit (E) → Table 7"},
+                  value=state.itu_import.victim_beam_direction,
+                  label="Direction of this beam (not in the file)", on_change=_on_dir) \
+            .props("dense outlined").classes("w-full")
+    direction = _beam_direction(state, current)
+    if direction:
+        ui.label(f"Direction: {_DIR_WORD[direction]} ({_SOURCE_NOTE.get(current['direction_source'], '')})") \
+            .classes("text-caption " + ("text-warning" if current["direction_source"] == "heuristic"
+                                        else "text-grey-7"))
+
+    # Frequency group - only a choice when the beam has more than one.
+    group = _chosen_group(state, current)
+    if len(current["groups"]) > 1:
+        def _grp_label(g: Dict[str, Any]) -> str:
+            return (f"{g['freq_center_ghz']:.4f} GHz  ({g['freq_min_mhz']:g}–{g['freq_max_mhz']:g} MHz)")
+
+        def _on_group(e) -> None:
+            state.itu_import.victim_group_index = e.value
+            _apply_beam(state)
+            step3_form.refresh()
+        ui.select({g["index"]: _grp_label(g) for g in current["groups"]}, value=group["index"],
+                  label="Frequency group of this beam", on_change=_on_group) \
+            .props("dense outlined").classes("w-full")
+
+    bits = [f"Frequency {group['freq_center_ghz']:.4f} GHz"]
+    gmax = group.get("ant_gain_dbi") or current.get("ant_gain_dbi")
+    diam = group.get("ant_diam_m") or current.get("ant_diam_m")
+    noise = group.get("noise_t") or current.get("noise_t")
+    if gmax:
+        bits.append(f"Gmax {gmax:.2f} dBi")
+    if diam:
+        bits.append(f"D {diam:g} m")
+    if noise:
+        bits.append(f"Te {noise:g} K")
+    ui.label(" · ".join(bits)).classes("text-caption text-grey-7")
+
+    _modulation_chooser(state, lambda: (_apply_beam(state), step3_form.refresh()))
+
+    ui.button("Re-apply for this beam", icon="refresh",
+              on_click=lambda: (_apply_beam(state), step3_form.refresh())).props("outline no-caps")
 
 
 # ===========================================================================
@@ -383,13 +462,38 @@ def _lookup_results(state: AppState) -> None:
                       "“Calculate from station specs”.", type="negative", multi_line=True)
             return
         freq = _band_center_ghz(band)
+        toks = victim_modulation.mod_tokens(row.get("Modulation"))
+        mod = next(iter(toks)) if len(toks) == 1 else None
         _save_victim(state, v["gr"], v["pr"], v["te"], v["b"],
-                     f"(ITU Table {row.get('Table') or table}, {band})")
+                     f"(ITU Table {row.get('Table') or table}, {band}"
+                     + (f", modulation {mod}" if mod else "") + ")", mod)
         _remember_band(state, band, freq)
         ui.notify(f"Gr = {v['gr']:.4f} dBi, Pr(p) = {v['pr']:.4f} dBW saved.", type="positive")
         step3_form.refresh()
 
-    ui.button("Use this row", icon="check", on_click=use_row).props("unelevated no-caps color=primary")
+    def use_worst() -> None:
+        usable = [r for r in rows if _row_values(table, r)["gr"] is not None
+                  and _row_values(table, r)["pr"] is not None]
+        row, info = victim_modulation.pick_row(usable, lambda r: _row_values(table, r), "WORST")
+        if row is None:
+            ui.notify("No row with both Gr and Pr(p) among the rows shown.", type="negative")
+            return
+        v = _row_values(table, row)
+        mod = info["modulation"]
+        _save_victim(state, v["gr"], v["pr"], v["te"], v["b"],
+                     f"(ITU Table {row.get('Table') or table}, {band}"
+                     + (f", modulation {mod} (worst case)" if mod else "") + ")", mod)
+        _remember_band(state, band, _band_center_ghz(band))
+        ui.notify(f"Worst case{f' ({mod})' if mod else ''}: Gr = {v['gr']:.4f} dBi, "
+                  f"Pr(p) = {v['pr']:.4f} dBW saved." + (f" {info['note']}" if info.get("note") else ""),
+                  type="positive", multi_line=True)
+        step3_form.refresh()
+
+    with ui.row().classes("q-gutter-sm"):
+        ui.button("Use this row", icon="check", on_click=use_row).props("unelevated no-caps color=primary")
+        if len(victim_modulation.available_modulations(rows)) == 2:
+            ui.button("Use worst case (A vs N)", icon="warning_amber", on_click=use_worst) \
+                .props("outline no-caps")
 
 
 def _lookup_panel(state: AppState) -> None:
@@ -457,6 +561,27 @@ def open_pr_calculator(state: AppState,
                 .classes("col")
             b_in = _drafted_number(state, "B — reference bandwidth (Hz)", "prd_B", 12500.0, fmt="%.1f") \
                 .classes("col")
+            
+            # --- NEW: Eq. 128 Te calculation inputs ---
+        ui.label("Optional: Calculate Te from antenna/receiver specs (AP7 Annex 7 Eq. 128)").classes("text-caption text-grey-7")
+        with ui.row().classes("w-full no-wrap q-gutter-sm"):
+            ta_in = _drafted_number(state, "Ta — antenna noise temp. (K)", "prd_Ta", 290.0).classes("col")
+            lt1_in = _drafted_number(state, "Lt1 — waveguide loss (dB)", "prd_Lt1", 0.0).classes("col")
+            tr_in = _drafted_number(state, "Tr — receiver noise temp. (K)", "prd_Tr", 150.0).classes("col")
+
+        def calc_te_eq128() -> None:
+            ta = _f(ta_in.value, 290.0)
+            lt1_db = _f(lt1_in.value, 0.0)
+            tr = _f(tr_in.value, 150.0)
+            lt1_linear = 10.0 ** (lt1_db / 10.0)
+            # Te = Ta + (lt1 - 1)*290 + Tr/lt1
+            te_calc = ta + (lt1_linear - 1.0) * 290.0 + tr / lt1_linear
+            te_in.value = te_calc
+            ui.notify(f"Te calculated via Eq. 128: {te_calc:.2f} K (Lt1 linear = {lt1_linear:.4f})", type="positive")
+
+        ui.button("Calculate Te from Eq. 128", icon="calculate", on_click=calc_te_eq128) \
+            .props("outline no-caps dense").classes("q-mb-sm")
+    # ------------------------------------------
         with ui.row().classes("w-full no-wrap q-gutter-sm"):
             nl_in = _drafted_number(state, "NL — link noise contribution (dB)", "prd_NL",
                                     Pr_calculations.NL_DEFAULT).classes("col")
@@ -576,15 +701,15 @@ def step3_form(state: AppState) -> None:
     ui.label("RR Appendix 7 Tables 7/8/9; Rec. ITU-R S.1430 Eq. 3; AP7 Annex 3 Eq. 84-97") \
         .classes("text-caption text-grey-7")
 
-    # With an imported ITU station that has a receive frequency, the automatic method is the default.
-    method = _draft(state, "s3_method", "itu" if _itu_receive_freqs(state) else "lookup")
+    # With an imported ITU station that has beams, the beam-based method is the default.
+    method = _draft(state, "s3_method", "itu" if _itu_beams(state) else "lookup")
     if method not in METHODS:
         method = "lookup"
 
     def _set_method(e) -> None:
         state.put_draft("s3_method", e.value)
-        if e.value == "itu" and _itu_receive_freqs(state):
-            _auto_itu(state)  # picking the automatic method applies it straight away
+        if e.value == "itu" and _chosen_beam(state) is not None:
+            _apply_beam(state)  # a beam was already chosen: apply it again
         step3_form.refresh()
 
     ui.radio(METHODS, value=method, on_change=_set_method).props("dense")

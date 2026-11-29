@@ -153,7 +153,7 @@ def ensure_layer_control(map_obj: folium.Map, **kwargs: Any) -> bool:
     for child in map_obj._children.values():
         if isinstance(child, folium.LayerControl):
             return False
-    folium.LayerControl(**kwargs).add_to(map_obj)
+    folium.LayerControl(collapsed=True, **kwargs).add_to(map_obj)
     return True
 
 
@@ -623,7 +623,7 @@ def add_coordination_contour(
             fill_color=color,
             fill_opacity=0.08,
             popup="Coordination Contour",
-            tooltip="Coordination Contour",
+            # tooltip="Coordination Contour",
         )
         _in_pane(contour_polygon, PANE_COORD)
         contour_group = folium.FeatureGroup(name="Coordination Contour")
@@ -896,7 +896,8 @@ def get_elevation_at_point(dem_path: str, lat: float, lon: float) -> Optional[fl
             value = dataset.read(1, window=((row, row + 1), (col, col + 1)))[0, 0]
             value = float(value)
 
-            if dataset.nodata is not None and value == dataset.nodata:
+            if (dataset.nodata is not None and value == dataset.nodata) or value != value \
+                    or value < -500:      # last two: NaN / undeclared void code (-32768, -9999 ...)
                 logger.warning(
                     "Elevation at (%s, %s) is nodata in %s", lat, lon, dem_path
                 )
@@ -957,7 +958,7 @@ def _reproject_dem_to_wgs84(
 # ---------------------------------------------------------------------------
 # tools/prepare_dem_overlay.py writes these two files once, at build time. When both exist
 # the map uses them (a plain Leaflet ImageOverlay) and never touches rasterio.
-BUNDLED_DEM_RELPATH = "data_sources/azerbaijan_dem.tif"
+BUNDLED_DEM_RELPATH = "data_sources/azerbaijan_dem_16bit.tif"
 HILLSHADE_PNG_RELPATH = "data_sources/dem_hillshade.png"
 HILLSHADE_BOUNDS_RELPATH = "data_sources/dem_bounds.json"
 
@@ -1488,6 +1489,8 @@ def draw_interference_sector(
             + f"<span style='color:{diff_color}; font-weight:bold'>{diff_note}</span>"
         )
 
+    popup_html += shielding_popup_block(result)     # "" unless the zone carries shielding keys
+
     sector_pts = _build_sector_polygon(
         earth_station_lat, earth_station_lon, azimuth, half_width,
         border_km, geod=geod,
@@ -1500,7 +1503,7 @@ def draw_interference_sector(
         fill_color=color,
         fill_opacity=0.35,
         popup=folium.Popup(popup_html, max_width=280),
-        tooltip=f"Az {azimuth:.0f}\u00b0: {status}",
+        # tooltip=f"Az {azimuth:.0f}\u00b0: {status}",
     )
     _in_pane(sector, PANE_COORD)
 
@@ -1683,6 +1686,7 @@ def add_interference_popup(
         rows.append(f"<b>Required distance:</b> {float(result_dict['required_distance_km']):.1f} km")
 
     popup_html = "<br>".join(rows)
+    popup_html += shielding_popup_block(result_dict)   # "" unless shielding keys are present
 
     try:
         folium.CircleMarker(
@@ -1704,7 +1708,7 @@ def add_interference_popup(
     return map_obj
 
 
-def create_interference_legend() -> str:
+def create_interference_legend(*, include_shielding: bool = False) -> str:
     """
     Build an HTML legend explaining the interference-visualization color
     coding (green = PASS, red = FAIL), styled as a fixed-position box.
@@ -1717,7 +1721,7 @@ def create_interference_legend() -> str:
 
     Raises: None. This function performs no I/O or external calls.
     """
-    return """
+    html = """
 <div style="
     position: fixed;
     bottom: 30px; left: 30px;
@@ -1748,6 +1752,264 @@ def create_interference_legend() -> str:
     </div>
 </div>
 """
+    if include_shielding:
+        html = html.rstrip()
+        assert html.endswith("</div>")
+        html = html[: -len("</div>")] + shielding_legend_rows() + "</div>"
+    return html
+
+
+# ---------------------------------------------------------------------------
+# Site shielding / horizon effect overlay (AP7 Eq. 23-25)
+# ---------------------------------------------------------------------------
+# AP7 has NO separate "earth curvature attenuation" term: curvature / beyond-horizon loss is
+# inside the Mode 1 ducting / troposcatter models (L5, L6, A1, A2). What can be isolated is the
+# site shielding Ah (Eq. 23-25; used in A1 Eq. 38 and, through eps_h, in A2 Eq. 41).
+# Ah > 0 removes range (orange); Ah < 0 (eps_h < 0) GAINS range (light blue).
+PANE_SHIELD = "shield_pane"
+Z_INDEX_SHIELD = 420            # above the DEM (250) and the default overlay pane (400),
+                                # below the PASS/FAIL sectors and contour (450): red/green stay on top
+SHIELDING_LABEL = "Site shielding / horizon effect (Eq. 23-25)"
+SHIELDING_GROUP_NAME = "Site shielding effect"
+SHIELD_COLOR_REMOVED = "#e67e00"    # orange: range removed
+SHIELD_COLOR_GAINED = "#5bb5ea"     # light blue: range gained
+SHIELD_COLOR_MODE2 = "#808080"      # grey: Mode 2 sets the final distance
+SHIELDING_LEGEND_SENTENCE = (
+    "Dashed line = range without horizon shielding. The gap is the range removed (or gained) "
+    "by site shielding Ah (AP7 Eq. 23-25). Beyond-horizon loss is modelled inside AP7 L5/L6; "
+    "there is no separate curvature term."
+)
+_SHIELDING_KEYS = ("eps_h", "ah_db", "km_lost", "final_km_lost", "set_by", "los_horizon_km",
+                   "excess_loss_db", "ah_part", "other_part")
+
+
+def _fnum(value: Any) -> Optional[float]:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def shielding_popup_block(result: Dict[str, Any]) -> str:
+    """HTML block "Site shielding / horizon effect" for a zone / result dict, or ``""`` when
+    the dict carries none of the new keys (so existing popups stay exactly as they were).
+
+    Shows eps_h, Ah, the range with vs without shielding (km and %), the excess loss over free
+    space at the signal end split into Ah / other, and the line-of-sight horizon distance.
+    """
+    if not isinstance(result, dict) or not any(k in result for k in _SHIELDING_KEYS):
+        return ""
+    rows: List[str] = []
+    eps = _fnum(result.get("eps_h"))
+    if eps is not None:
+        rows.append(f"eps_h (horizon elevation): {eps:+.2f}&deg;")
+    ah = _fnum(result.get("ah_db"))
+    if ah is not None:
+        rows.append(f"Site shielding Ah: {ah:+.2f} dB")
+
+    def _range_line(label: str, with_km: Any, without_km: Any, lost: Any, pct: Any) -> None:
+        w, wo, d = _fnum(with_km), _fnum(without_km), _fnum(lost)
+        if w is None or wo is None or d is None:
+            return
+        if d > 0:
+            verdict, col = "removed", SHIELD_COLOR_REMOVED
+        elif d < 0:
+            verdict, col = "gained", "#2a85c0"
+        else:
+            verdict, col = "unchanged", "#555"
+        p = _fnum(pct)
+        pct_txt = f" ({-p:+.1f}%)" if (p is not None and d != 0) else ""
+        rows.append(f"{label}: {w:.1f} km with / {wo:.1f} km without shielding &rarr; "
+                    f"<span style='color:{col}; font-weight:bold'>{abs(d):.1f} km {verdict}</span>{pct_txt}")
+
+    _range_line("Mode 1 range", result.get("mode1_actual_km"), result.get("mode1_flat_km"),
+                result.get("km_lost"), result.get("km_lost_pct"))
+    set_by = result.get("set_by")
+    if set_by:
+        _range_line(f"Final distance (set by {set_by})", result.get("final_actual_km"),
+                    result.get("final_flat_km"), result.get("final_km_lost"),
+                    result.get("final_km_lost_pct"))
+        if set_by == "Mode 2" and (_fnum(result.get("final_km_lost")) or 0.0) == 0.0:
+            rows.append("<i>Final distance set by Mode 2 (rain scatter) - not horizon dependent</i>")
+
+    ex, ahp, oth = (_fnum(result.get("excess_loss_db")), _fnum(result.get("ah_part")),
+                    _fnum(result.get("other_part")))
+    if ex is not None:
+        line = f"Excess loss over free space at signal end: {ex:.1f} dB"
+        if ahp is not None and oth is not None:
+            line += f" (Ah {ahp:+.1f} dB + other {oth:+.1f} dB)"
+        rows.append(line)
+    elif result.get("excess_note"):
+        rows.append(f"Excess loss over free space: {result['excess_note']}")
+    bex = _fnum(result.get("border_excess_loss_db"))
+    if bex is not None:
+        line = f"Excess loss at border ({_fnum(result.get('border_km')) or 0.0:.1f} km): {bex:.1f} dB"
+        bah, both = _fnum(result.get("border_ah_part")), _fnum(result.get("border_other_part"))
+        if bah is not None and both is not None:
+            line += f" (Ah {bah:+.1f} dB + other {both:+.1f} dB)"
+        rows.append(line)
+    los = _fnum(result.get("los_horizon_km"))
+    if los is not None:
+        rows.append(f"Line-of-sight horizon (k=4/3): {los:.1f} km")
+    if not rows:
+        return ""
+    return ("<hr style='margin:4px 0'><b>Site shielding / horizon effect</b><br>"
+            + "<br>".join(rows))
+
+
+def _ring_polygon(lat: float, lon: float, azimuth: float, half_width: float, r_in: float,
+                  r_out: float, geod: Optional["Geod"], arc_points: int = 6) -> List[Tuple[float, float]]:
+    """Closed annular wedge between radii ``r_in`` and ``r_out`` (km) around ``azimuth``."""
+    a0, a1 = azimuth - half_width, azimuth + half_width
+    n = max(arc_points - 1, 1)
+    outer = [_polar_to_latlon(lat, lon, a0 + (a1 - a0) * i / n, r_out, geod=geod) for i in range(arc_points)]
+    inner = [_polar_to_latlon(lat, lon, a1 - (a1 - a0) * i / n, r_in, geod=geod) for i in range(arc_points)]
+    return outer + inner
+
+
+def add_shielding_overlay(
+    map_obj: folium.Map,
+    earth_station_lat: float,
+    earth_station_lon: float,
+    metrics: Dict[float, Dict[str, Any]],
+    geod: Optional["Geod"] = None,
+    *,
+    half_width: Optional[float] = None,
+    es_height_m: Optional[float] = None,
+    target_height_m: Optional[float] = None,
+    skipped: Optional[Dict[float, str]] = None,
+    name: str = SHIELDING_GROUP_NAME,
+) -> Dict[str, Any]:
+    """Add the toggleable "Site shielding effect" layer (own pane above the DEM).
+
+    ``metrics`` is the ``{azimuth: metrics}`` of ``core.curvature_overlay``. Per azimuth:
+
+    * a thin dashed line joins the "no-shielding" final contour (``final_flat_km``);
+    * a wedge (same half-width as the PASS/FAIL sectors) spans the gap between the actual and
+      the no-shielding final distance: ORANGE where range is REMOVED, LIGHT BLUE where it is
+      GAINED (eps_h < 0);
+    * azimuths whose final distance is set by Mode 2 (rain scatter) and not changed by the
+      shielding get only a thin grey outline band (not horizon dependent);
+    * a small black tick marks the line-of-sight horizon distance (k = 4/3).
+
+    The existing red / green sector colours are not touched. Returns a ``layer_status`` dict.
+    """
+    if not isinstance(map_obj, folium.Map):
+        raise TypeError("map_obj must be a folium.Map instance")
+    if Geod is None:
+        raise ImportError("pyproj is required for geodesic calculations. Install it with 'pip install pyproj'.")
+    geod = geod or Geod(ellps="WGS84")
+    rows = [m for _az, m in sorted(metrics.items(), key=lambda kv: kv[0])]
+    if not rows:
+        return layer_status(False, "no azimuths", severity="warn",
+                            detail="No azimuth had usable horizon data.")
+    if half_width is None:
+        half_width = interference_half_width([{"azimuth": m["azimuth"]} for m in rows])
+
+    _ensure_pane(map_obj, PANE_SHIELD, Z_INDEX_SHIELD)
+    group = folium.FeatureGroup(name=name)
+    group.add_to(map_obj)
+
+    # --- dashed "no-shielding" final contour -------------------------------------------
+    flat_pts = [_polar_to_latlon(earth_station_lat, earth_station_lon, m["azimuth"],
+                                 m["final_flat_km"], geod=geod) for m in rows]
+    if len(flat_pts) > 1:
+        flat_pts.append(flat_pts[0])
+        _in_pane(folium.PolyLine(
+            locations=flat_pts, color="#333333", weight=1.2, dash_array="6, 5", opacity=0.85,
+            tooltip="Range without horizon shielding (Ah = 0, eps_h = 0)",
+        ), PANE_SHIELD).add_to(group)
+
+    h_es = f"{es_height_m:g}" if es_height_m is not None else "?"
+    h_vic = f"{target_height_m:g}" if target_height_m is not None else "?"
+    n_removed = n_gained = n_mode2 = 0
+    for m in rows:
+        az = m["azimuth"]
+        r_act, r_flat = float(m["final_actual_km"]), float(m["final_flat_km"])
+        lost = float(m["final_km_lost"])
+        mode2_only = (m.get("set_by") == "Mode 2") and lost == 0.0
+
+        if mode2_only:
+            # Final distance set by Mode 2: not horizon dependent -> thin grey outline only.
+            ring = _ring_polygon(earth_station_lat, earth_station_lon, az, half_width,
+                                 0.97 * r_act, r_act, geod)
+            _in_pane(folium.Polygon(
+                locations=ring, color=SHIELD_COLOR_MODE2, weight=0.8, fill=False, opacity=0.7,
+                tooltip="Final distance set by Mode 2 (rain scatter) - not horizon dependent",
+            ), PANE_SHIELD).add_to(group)
+            n_mode2 += 1
+        elif lost != 0.0:
+            removed = lost > 0.0
+            color = SHIELD_COLOR_REMOVED if removed else SHIELD_COLOR_GAINED
+            ring = _ring_polygon(earth_station_lat, earth_station_lon, az, half_width,
+                                 min(r_act, r_flat), max(r_act, r_flat), geod)
+            what = "removed" if removed else "gained"
+            tip = (f"Az {az:.0f}\u00b0: {abs(lost):.1f} km {what} by site shielding "
+                   f"(eps_h {m['eps_h']:+.2f}\u00b0" + (f", Ah {m['ah_db']:+.1f} dB" if m.get("ah_db") is not None else "")
+                   + f"); {r_act:.1f} km with vs {r_flat:.1f} km without")
+            if m.get("set_by") == "Mode 2":
+                tip += "; final distance set by Mode 2 - without shielding Mode 1 would set it"
+            _in_pane(folium.Polygon(
+                locations=ring, color=color, weight=1, fill=True, fill_color=color,
+                fill_opacity=0.45 if removed else 0.40, dash_array="3, 3" if removed else None,
+                tooltip=tip,
+            ), PANE_SHIELD).add_to(group)
+            n_removed += int(removed)
+            n_gained += int(not removed)
+
+        # --- small black tick at the line-of-sight horizon -------------------------------
+        los = _fnum(m.get("los_horizon_km"))
+        if los and los > 0:
+            tick = [_polar_to_latlon(earth_station_lat, earth_station_lon,
+                                     az + f * half_width * 0.6, los, geod=geod) for f in (-1.0, 1.0)]
+            _in_pane(folium.PolyLine(
+                locations=tick, color="black", weight=2, opacity=0.9,
+                tooltip=(f"Line-of-sight horizon, k=4/3, h_es={h_es} m, h_victim={h_vic} m; "
+                         "beyond this the AP7 L5/L6 models apply"),
+            ), PANE_SHIELD).add_to(group)
+
+    skipped = dict(skipped or {})
+    detail = ""
+    if skipped:
+        detail = "Skipped (no horizon data / Mode 1 failure): " + ", ".join(
+            f"{a:g}\u00b0" for a in sorted(skipped))
+    logger.info("Shielding overlay: %d removed, %d gained, %d Mode 2 outlines, %d skipped",
+                n_removed, n_gained, n_mode2, len(skipped))
+    return layer_status(True, "OK", count=len(rows), detail=detail,
+                        removed=n_removed, gained=n_gained, mode2=n_mode2, skipped=len(skipped))
+
+
+def shielding_legend_rows() -> str:
+    """Legend rows (HTML) for the shielding layer; shared by the interference legend and the
+    stand-alone shielding legend."""
+    sw = "display:inline-block; width:14px; height:12px; margin-right:6px; vertical-align:middle;"
+    return (
+        f"<div style=\"font-weight:bold; margin:6px 0 4px;\">{SHIELDING_LABEL}</div>"
+        f"<div style=\"margin-bottom:3px;\"><span style=\"{sw} background:{SHIELD_COLOR_REMOVED};"
+        f" opacity:0.6; border:1px dashed {SHIELD_COLOR_REMOVED};\"></span>Range removed (Ah &gt; 0)</div>"
+        f"<div style=\"margin-bottom:3px;\"><span style=\"{sw} background:{SHIELD_COLOR_GAINED};"
+        f" opacity:0.6; border:1px solid {SHIELD_COLOR_GAINED};\"></span>Range gained (Ah &lt; 0)</div>"
+        f"<div style=\"margin-bottom:3px;\"><span style=\"{sw} height:0; border-top:2px dashed #333;"
+        f" margin-bottom:3px;\"></span>Range without shielding</div>"
+        f"<div style=\"margin-bottom:3px;\"><span style=\"{sw} border:1px solid {SHIELD_COLOR_MODE2};\">"
+        f"</span>Set by Mode 2 (not horizon dependent)</div>"
+        f"<div style=\"margin-bottom:3px;\"><span style=\"{sw} height:0; border-top:3px solid black;"
+        f" width:10px; margin-bottom:3px;\"></span>Line-of-sight horizon (k=4/3)</div>"
+        f"<div style=\"max-width:260px; font-size:11px; color:#444; margin-top:4px;\">"
+        f"{SHIELDING_LEGEND_SENTENCE}</div>"
+    )
+
+
+def create_shielding_legend() -> str:
+    """Stand-alone legend box for the shielding layer (used when no PASS/FAIL sectors exist;
+    otherwise the same rows are appended to :func:`create_interference_legend`)."""
+    return (
+        "<div style=\"position: fixed; bottom: 30px; left: 30px; z-index: 9999; background-color: white;"
+        " padding: 10px 14px; border: 2px solid #666; border-radius: 6px; font-size: 13px;"
+        " font-family: Arial, sans-serif; box-shadow: 2px 2px 6px rgba(0,0,0,0.3);\">"
+        + shielding_legend_rows() + "</div>"
+    )
 
 
 if __name__ == "__main__":

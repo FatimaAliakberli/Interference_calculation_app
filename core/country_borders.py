@@ -3,8 +3,9 @@ core/country_borders.py — Natural Earth country-border lookup for the
 "Border Analysis & Mitigation" step (Step 8) of the Link Budget Calculator.
 
 Loads the Natural Earth "Admin 0 - Countries" dataset from the copy bundled
-with the app (data_sources/ne_10m_admin_0_countries.geojson, resolved with
-get_resource_path) and ONLY downloads it from naciscdn.org as an absolute last
+with the app (data_sources/ne_10m_admin_0_countries.shp - the SAME file that
+core/path_composition.py prefers - falling back to the .geojson only when the
+.shp is absent; resolved with get_resource_path) and ONLY downloads it from naciscdn.org as an absolute last
 resort if the bundled file is missing. For a set of azimuths from an earth station,
 finds the geodesic distance to the nearest FOREIGN country's border along
 each azimuth ray.
@@ -63,12 +64,46 @@ NATURAL_EARTH_URLS = {
 }
 
 # Bundled (offline) copy of the 10m Admin-0 countries layer. Checked FIRST.
-BUNDLED_BORDERS_RELPATH = "data_sources/ne_10m_admin_0_countries.geojson"
+# The .shp is preferred so that border detection (this module) and path composition
+# (core/path_composition.py, which also prefers the .shp) always read the SAME dataset.
+# The .geojson is only a fallback for installs that ship nothing else.
+BUNDLED_BORDERS_RELPATHS = (
+    "data_sources/ne_10m_admin_0_countries.shp",
+    "data_sources/ne_10m_admin_0_countries.geojson",
+)
+BUNDLED_BORDERS_RELPATH = BUNDLED_BORDERS_RELPATHS[0]      # kept for older callers
 
 
 def bundled_borders_path() -> str:
-    """Absolute path of the bundled GeoJSON (may not exist - callers check)."""
-    return get_resource_path(BUNDLED_BORDERS_RELPATH)
+    """Absolute path of the bundled borders file: the first of BUNDLED_BORDERS_RELPATHS
+    that exists (.shp before .geojson). When none exists the .shp path is returned, so the
+    "file not found" message names the preferred file. Callers check existence."""
+    for rel in BUNDLED_BORDERS_RELPATHS:
+        p = get_resource_path(rel)
+        if os.path.isfile(p):
+            return p
+    return get_resource_path(BUNDLED_BORDERS_RELPATHS[0])
+
+
+def borders_file_report() -> dict:
+    """Which borders file is used and whether a second, different-format copy also exists.
+
+    Returns {"used": path or None, "ignored": [paths], "warning": str or None}. A non-empty
+    ``ignored`` list is only informational (the .shp wins); it flags that an old .geojson
+    is lying around and is NOT what the app reads."""
+    existing = [get_resource_path(r) for r in BUNDLED_BORDERS_RELPATHS
+                if os.path.isfile(get_resource_path(r))]
+    if not existing:
+        return {"used": None, "ignored": [],
+                "warning": "No bundled borders file found - the app would fall back to a coarse "
+                           "online download (or no borders). Put ne_10m_admin_0_countries.shp "
+                           "(with its .dbf/.shx/.prj) in data_sources/."}
+    used, ignored = existing[0], existing[1:]
+    warn = None
+    if ignored:
+        warn = ("Both .shp and .geojson border files exist; the app uses " + os.path.basename(used)
+                + " and ignores " + ", ".join(os.path.basename(p) for p in ignored) + ".")
+    return {"used": used, "ignored": ignored, "warning": warn}
 
 
 # Candidate column names Natural Earth's Admin-0 Countries layer uses for a
@@ -92,7 +127,7 @@ _REQUIRED_LIBS_MSG = (
 
 
 def _check_dependencies():
-    # `requests` is deliberately NOT required here: the bundled GeoJSON needs no
+    # `requests` is deliberately NOT required here: the bundled borders file needs no
     # network. It is checked only if the last-resort download is actually attempted.
     missing = [name for name, mod in (
         ("geopandas", gpd),
@@ -149,7 +184,8 @@ def load_country_borders(resolution: str = "110m", min_area_deg2: float = DEFAUL
     Cached for the session.
 
     Source order:
-      1. The bundled ``data_sources/ne_10m_admin_0_countries.geojson`` (located with
+      1. The bundled ``data_sources/ne_10m_admin_0_countries.shp`` (or, only if that is
+         absent, the ``.geojson``; located with
          get_resource_path, so it also works inside a PyInstaller build). When it
          exists it is ALWAYS used - fully offline - and ``resolution`` is ignored,
          because the bundled file is the 10m layer.

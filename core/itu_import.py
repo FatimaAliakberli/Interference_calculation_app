@@ -612,7 +612,8 @@ def extract_earth_stations(e_stn_df):
             "sat_name": sat_name,
             "sat_long_nom": sat_long_nom,
             "azm_fr": azm_fr,   # operating azimuth sector start (deg from true north, clockwise) or None
-            "az_to": az_to,     # operating azimuth sector end (e_stn.azm_to) or None
+            "azm_to": az_to,    # operating azimuth sector end (e_stn.azm_to) or None  <-- key left_pane reads
+            "az_to": az_to,     # legacy alias kept for any other caller
             "ant_alt": ant_alt, # antenna altitude, m above mean sea level (e_stn.ant_alt) or None
             "row_index": idx,
         })
@@ -959,6 +960,30 @@ def extract_frequency_ghz(ntc_id, grp_df, mode="average"):
 
 _GRP_ID_COLUMNS = ("grp_id",)
 _NOISE_T_COLUMNS = ("noise_t",)
+# Bandwidth columns of grp, in order of preference: a plain bandwidth first, then the
+# max / min variants of an assigned-bandwidth range (the larger value is the safer
+# one for interference screening, so *_max is tried before *_min).
+_BANDWIDTH_COLUMNS = ("bw", "bandwidth", "bw_max", "b_max", "bw_min", "b_min")
+
+
+def _bandwidth_to_hz(value):
+    """
+    Convert a raw grp bandwidth cell to Hz, or None if it is not a usable positive number.
+
+    The unit of the raw value is NOT reliable across SNS exports, so it is guessed from
+    its magnitude (a heuristic - treat the result as a hint, not a filed fact):
+      * value >= 1000  -> assumed to already be in Hz (e.g. 36e6, 12500, 500000)
+      * 0 < value < 1000 -> assumed to be in MHz (e.g. 36 -> 36 MHz) and multiplied by 1e6
+    Typical satellite carriers span ~10 kHz to ~1 GHz, so the two ranges do not overlap in
+    practice. The brief's looser rule ("< 100000 may be MHz") was NOT used because it would
+    mis-scale ordinary narrow carriers given in Hz (e.g. 12 500 Hz). Note that the ITU SNS
+    Preface defines some bandwidth items in kHz; a kHz value >= 1000 (e.g. 36000 for 36 MHz)
+    would be read here as 36 kHz. If the export in use is kHz, change the scaling below.
+    """
+    bw = _to_float_or_none(value)
+    if bw is None or bw <= 0:
+        return None
+    return bw * 1.0e6 if bw < 1000.0 else bw
 
 
 def _norm_direction(value):
@@ -1138,6 +1163,12 @@ def extract_all_frequencies(ntc_id, grp_df, e_ant_df=None):
                                             # system noise temperature of THIS
                                             # station's own receive chain
          "pwr_max_dbw": float or None,      # grp.pwr_max
+         "bandwidth_hz": float or None,     # OCCUPIED bandwidth in Hz = (freq_max - freq_min) * 1e6 / 2
+                                            # (the grp span is the full width, halved here);
+                                            # None when the span is zero (single-frequency group)
+         "grp_bandwidth_hz": float or None, # grp bw/bandwidth/bw_max/... converted to Hz
+                                            # (unit guessed from magnitude - _bandwidth_to_hz);
+                                            # informational only, not used by the correction
          "ant_gain_dbi": float or None,     # e_ant.gain = Gmax, NOT Gt/Gr
          "ant_diam_m": float or None}       # e_ant.ant_diam
     EVERY grp row of the notice is returned - none is dropped because of its
@@ -1165,6 +1196,10 @@ def extract_all_frequencies(ntc_id, grp_df, e_ant_df=None):
     beam_col = _get_col(grp_df, *_BEAM_NAME_COLUMNS)
     noise_col = _get_col(grp_df, *_NOISE_T_COLUMNS)
     pwr_col = _get_col(grp_df, *_PWR_MAX_COLUMNS)
+    # Every bandwidth-like column present, in preference order. A row's bandwidth is the first
+    # of them that holds a usable number, so a blank 'bw' still falls back to 'bw_max' etc.
+    bw_cols = [c for c in (_get_col(grp_df, name) for name in _BANDWIDTH_COLUMNS) if c is not None]
+    bw_cols = list(dict.fromkeys(bw_cols))  # de-duplicate, keep order
 
     matches = _rows_for_ntc(grp_df, ntc_col, ntc_id)
 
@@ -1207,6 +1242,23 @@ def extract_all_frequencies(ntc_id, grp_df, e_ant_df=None):
             if direction:
                 direction_source = "heuristic"
 
+        # Bandwidth (Hz): first usable value among the bandwidth columns (see _bandwidth_to_hz
+        # for the unit heuristic). None when grp has no bandwidth column or the cell is blank.
+        bw_hz = None
+        for bw_col in bw_cols:
+            bw_hz = _bandwidth_to_hz(row[bw_col])
+            if bw_hz is not None:
+                break
+
+        # Occupied bandwidth (Hz) from the frequency span of the group. The span
+        # (freq_max - freq_min) is the full width, so it is divided by 2 to get the bandwidth.
+        # A zero span (single frequency, or only one bound filled) gives None so downstream
+        # code applies no bandwidth correction (safe default).
+        freq_min_mhz, freq_max_mhz = lo, hi
+        bandwidth_hz = (freq_max_mhz - freq_min_mhz) * 1e6 
+        if bandwidth_hz <= 0:
+            bandwidth_hz = None
+
         ant = None
         if e_ant_df is not None:
             if beam:
@@ -1226,6 +1278,9 @@ def extract_all_frequencies(ntc_id, grp_df, e_ant_df=None):
             "beam_name": beam,
             "noise_t": _to_float_or_none(row[noise_col]) if noise_col is not None else None,
             "pwr_max_dbw": _to_float_or_none(row[pwr_col]) if pwr_col is not None else None,
+            "bandwidth_hz": bandwidth_hz,      # occupied bandwidth in Hz from the freq span, or None
+            "grp_bandwidth_hz": bw_hz,         # grp bandwidth column in Hz (heuristic unit, see
+                                               # _bandwidth_to_hz) or None; informational
             "ant_gain_dbi": (ant or {}).get("gain_dbi"),
             "ant_diam_m": (ant or {}).get("ant_diam_m"),
         })
@@ -1253,6 +1308,57 @@ def classify_frequencies_by_direction(frequencies):
         d = _norm_direction(f.get("direction") or f.get("emi_rcp"))
         result["transmit" if d == "E" else "receive" if d == "R" else "unknown"].append(f)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Beams of an earth station (grp.beam_name + grp.emi_rcp)
+# ---------------------------------------------------------------------------
+
+def list_beams(frequencies):
+    """
+    Group extract_all_frequencies() output into the BEAMS of one earth station.
+
+    A beam is identified like e_ant's real key: (beam_name, emi_rcp). The same
+    beam_name filed once as 'E' and once as 'R' gives two entries, because the
+    transmit and receive chains have different gain / noise / frequency.
+
+    Returns a list (table order preserved) of dicts:
+        {"key": "BEAM|R",              # unique, stable id (used in state / selects)
+         "beam_name": str or None,
+         "label": "BEAM - Receive (R)",
+         "direction": 'E' | 'R' | None,
+         "direction_source": 'emi_rcp' | 'e_ant' | 'heuristic' | 'unknown',
+         "groups": [freq dicts of this beam],       # every grp row of the beam
+         "ant_gain_dbi": float | None,              # Gmax of the beam (first group that has it)
+         "ant_diam_m": float | None,
+         "noise_t": float | None}                   # grp.noise_t (K) of the beam
+    """
+    beams, order = {}, []
+    for f in frequencies or []:
+        if not isinstance(f, dict):
+            continue
+        name = f.get("beam_name") or None
+        d = _norm_direction(f.get("direction") or f.get("emi_rcp"))
+        key = f"{name or '(unnamed)'}|{d or '?'}"
+        b = beams.get(key)
+        if b is None:
+            word = {"E": "Transmit (E)", "R": "Receive (R)"}.get(d, "direction unknown")
+            b = beams[key] = {
+                "key": key, "beam_name": name,
+                "label": f"{name or '(unnamed beam)'} - {word}",
+                "direction": d, "direction_source": f.get("direction_source") or "unknown",
+                "groups": [], "ant_gain_dbi": None, "ant_diam_m": None, "noise_t": None,
+            }
+            order.append(key)
+        b["groups"].append(f)
+        # a genuine emi_rcp beats an inferred direction source
+        if f.get("direction_source") == "emi_rcp":
+            b["direction_source"] = "emi_rcp"
+        for src, dst in (("ant_gain_dbi", "ant_gain_dbi"), ("ant_diam_m", "ant_diam_m"),
+                         ("noise_t", "noise_t")):
+            if b[dst] is None and _to_float_or_none(f.get(src)) is not None:
+                b[dst] = _to_float_or_none(f.get(src))
+    return [beams[k] for k in order]
 
 
 # ---------------------------------------------------------------------------

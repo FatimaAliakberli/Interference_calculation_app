@@ -37,6 +37,8 @@ def safe_read_dem(src, lon, lat):
             return None
         if np.isnan(elev_value):
             return None
+        if elev_value < -500:       # undeclared void code (-32768, -9999 ...)
+            return None
 
         return float(elev_value)
 

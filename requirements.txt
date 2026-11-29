@@ -15,3 +15,4 @@ requests
 pyshp                # imported as "shapefile"
 access-parser        # ITU .mdb import (pure Python, works on any laptop)
 pyodbc; sys_platform == "win32"   # optional faster .mdb import if the MS Access ODBC driver exists
+openpyxl

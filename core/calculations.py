@@ -261,6 +261,25 @@ def gmax_from_d_over_lambda(d_over_lambda, eta=ETA_DEFAULT):
     return 10.0 * math.log10(eta * (math.pi * d_over_lambda) ** 2)
 
 
+def scale_gmax_for_d_over_lambda(gmax_old_dbi, d_over_lambda_old, d_over_lambda_new):
+    """Main-beam gain after the dish size changes at a fixed frequency and efficiency:
+
+        Gmax_new = Gmax_old + 20 * log10( (D/lambda)_new / (D/lambda)_old )
+
+    This is the same G = eta * (pi * D/lambda)^2 law as gmax_from_d_over_lambda(), applied as a
+    RATIO, so it keeps the antenna's own (e.g. filed) efficiency instead of silently replacing it
+    with eta = 0.55, and it returns exactly Gmax_old when the diameter is unchanged. Used by the
+    Step 9 mitigation panel: a bigger dish has a higher Gmax. Returns Gmax_old_dbi unchanged if
+    any argument is missing / not positive."""
+    try:
+        g0, a, b = float(gmax_old_dbi), float(d_over_lambda_old), float(d_over_lambda_new)
+    except (TypeError, ValueError):
+        return gmax_old_dbi
+    if not (a > 0 and b > 0) or g0 != g0:
+        return gmax_old_dbi
+    return g0 + 20.0 * math.log10(b / a)
+
+
 def _pos(x):
     """float(x) if it is a finite number > 0, else None (0 / blank = 'missing')."""
     try:
@@ -398,6 +417,56 @@ def gain_at_phi(phi_val, d_over_lambda, gmax):
         "gain": g,
         "branch": branch,
     }
+
+
+# ---------------------------------------------------------------------------
+# Per-azimuth horizon gain Gt(alpha): the "teardrop" (Eq. 89 + Eq. 97)
+# ---------------------------------------------------------------------------
+
+def off_axis_angle_deg(azimuth, sat_az, sat_el, horizon_el):
+    """Off-axis angle phi (deg, 0-180) between the satellite direction (sat_az, sat_el) and the
+    horizon direction (azimuth, horizon_el). All inputs in degrees:
+
+        cos(phi) = cos(eps_h) cos(eps_s) cos(alpha - alpha_s) + sin(eps_h) sin(eps_s)
+    """
+    eh, es = math.radians(horizon_el), math.radians(sat_el)
+    d_az = math.radians(azimuth - sat_az)
+    val = math.cos(eh) * math.cos(es) * math.cos(d_az) + math.sin(eh) * math.sin(es)
+    return math.degrees(math.acos(_clamp(val)))
+
+
+def get_gain_details_for_azimuth(azimuth, sat_az, sat_el, horizon_el, gmax, d_over_lambda):
+    """Like get_gain_for_azimuth() but returns the Eq. 97 dict from gain_at_phi() (gain, branch,
+    g1, phi_m, phi_r, ...) with the off-axis angle added as ``phi``."""
+    phi_val = off_axis_angle_deg(azimuth, sat_az, sat_el, horizon_el)
+    out = gain_at_phi(phi_val, d_over_lambda, gmax)
+    out["phi"] = phi_val
+    return out
+
+
+def get_gain_for_azimuth(azimuth, sat_az, sat_el, horizon_el, gmax, d_over_lambda):
+    """Horizon antenna gain Gt(alpha) in dBi for ONE azimuth.
+
+    Step A - off-axis angle phi from the satellite direction (sat_az, sat_el) to the horizon
+             direction (azimuth, horizon_el)           [off_axis_angle_deg()]
+    Step B - Eq. 97 pattern G(phi) (ITU-R S.465 / AP7 Annex 3):
+               0      <= phi < phi_m : Gmax - 2.5e-3 * (D/lambda * phi)^2   (main beam)
+               phi_m  <= phi < phi_r : G1                                   (first side lobe)
+               phi_r  <= phi < 36    : 29 - 25 log10(phi)                   (far side lobes)
+               phi    >= 36          : -10 dBi                              (back-lobe floor)
+
+    Nothing here knows about an operating azimuth sector: pointing away from the satellite
+    drops the gain to the -10 dBi floor purely through phi. Call it for all 0-360 degrees.
+    """
+    return float(get_gain_details_for_azimuth(
+        azimuth, sat_az, sat_el, horizon_el, gmax, d_over_lambda)["gain"])
+
+
+def satellite_azimuth_elevation(zeta, delta, i=0.0, K=K_DEFAULT):
+    """(alpha_s, eps_s) in degrees, Eq. 85-88, for an earth station at latitude ``zeta``, a
+    satellite at sub-satellite latitude ``i`` (0 for the GSO) and longitude difference ``delta``
+    (satellite minus station, + East)."""
+    return alpha_s(zeta, i, delta), eps_s(zeta, i, delta, K)
 
 
 def main():

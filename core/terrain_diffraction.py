@@ -47,6 +47,40 @@ except ImportError:
 SPEED_OF_LIGHT_M_S = 299_792_458.0
 NU_CLEAR_LOS_THRESHOLD = -0.78  # ITU-R P.526: J(nu) = 0 for nu <= this
 
+# Any DEM value below this is treated as a void / nodata code (e.g. -32768, -9999) even when the
+# GeoTIFF does not declare a nodata value. Real land/sea-level terrain is never this low
+# (the lowest dry land on Earth is about -430 m).
+VOID_FLOOR_M = -500.0
+
+# Earth curvature (ITU-R P.526 / P.452 "equivalent earth radius" method). A terrain point at
+# distances d1 / d2 from the two terminals is raised by the bulge d1*d2 / (2 * k * R) relative to
+# the straight chord between the terminals; k = 4/3 is the standard-atmosphere effective-radius
+# factor. Without it the profile is treated as flat and the diffraction loss of long paths is
+# UNDER-estimated (about 150 m at the middle of a 100 km path).
+EARTH_RADIUS_M = 6_371_000.0
+K_FACTOR_DEFAULT = 4.0 / 3.0
+
+# Sampling density limits (the UI control and any caller are clamped to this range).
+MIN_NUM_POINTS = 50
+MAX_NUM_POINTS = 500
+DEFAULT_NUM_POINTS = 100
+
+
+def earth_bulge_m(d1_m, d2_m, k_factor=K_FACTOR_DEFAULT, earth_radius_m=EARTH_RADIUS_M):
+    """Earth bulge (m) at a point d1_m / d2_m from the two terminals:
+    d1 * d2 / (2 * k * R). Zero at either terminal, maximal in the middle."""
+    return (d1_m * d2_m) / (2.0 * k_factor * earth_radius_m)
+
+
+def clamp_num_points(value, default=DEFAULT_NUM_POINTS):
+    """int(value) limited to [MIN_NUM_POINTS, MAX_NUM_POINTS]; `default` for anything that is
+    not a number (None, '', NaN)."""
+    try:
+        n = int(round(float(value)))
+    except (TypeError, ValueError, OverflowError):
+        return int(default)
+    return max(MIN_NUM_POINTS, min(MAX_NUM_POINTS, n))
+
 # Fraction of the total path length excluded from the knife-edge search at
 # EACH end. This matters because nu = h * sqrt((2/lambda)*(1/d1 + 1/d2)):
 # right next to either terminal, one of d1/d2 -> 0 while h also -> a small
@@ -115,6 +149,8 @@ def _safe_read_dem(src, lon, lat):
         if src.nodata is not None and val == src.nodata:
             return None
         if math.isnan(val):
+            return None
+        if val < VOID_FLOOR_M:      # undeclared void code (-32768, -9999 ...)
             return None
         return val
     except Exception:
@@ -204,7 +240,8 @@ def extract_elevation_profile(es_lat, es_lon, target_lat, target_lon,
 
 def calculate_knife_edge_diffraction(es_lat, es_lon, es_height_m,
                                       target_lat, target_lon, target_height_m,
-                                      dem_path, frequency_GHz, num_points=100):
+                                      dem_path, frequency_GHz, num_points=100,
+                                      earth_bulge=True, k_factor=K_FACTOR_DEFAULT):
     """
     ITU-R P.526 single knife-edge diffraction loss over a DEM-derived
     terrain profile between an earth station and a target point.
@@ -219,8 +256,11 @@ def calculate_knife_edge_diffraction(es_lat, es_lon, es_height_m,
        reference height above ground).
     3. At every intermediate sample, compute the terrain height above
        the LoS line (h, metres — positive means the terrain pokes up
-       into the path) and the Fresnel-Kirchhoff diffraction parameter
-       for a knife edge placed at that point:
+       into the path). With ``earth_bulge=True`` (default) the Earth's
+       curvature bulge d1*d2/(2*k*R) (k = 4/3, R = 6371 km) is ADDED to the
+       terrain height first, i.e.  h = E_terrain + bulge - LoS.  Then the
+       Fresnel-Kirchhoff diffraction parameter for a knife edge placed at
+       that point:
 
            nu = h * sqrt( (2/lambda) * (1/d1 + 1/d2) )
 
@@ -250,6 +290,12 @@ def calculate_knife_edge_diffraction(es_lat, es_lon, es_height_m,
         Operating frequency (GHz), used for the wavelength.
     num_points : int
         Number of DEM samples along the path. Default 100.
+        (Use clamp_num_points() for user input: 50 ... 500.)
+    earth_bulge : bool
+        Add the Earth-curvature bulge to the terrain (default True).
+        False reproduces the old flat-Earth behaviour (for comparison only).
+    k_factor : float
+        Effective-Earth-radius factor for the bulge (default 4/3).
 
     Returns
     -------
@@ -262,6 +308,10 @@ def calculate_knife_edge_diffraction(es_lat, es_lon, es_height_m,
             "obstruction_lat": float, "obstruction_lon": float,
             "clear_line_of_sight": bool,   # True if nu <= -0.78 (no loss)
             "wavelength_m": float,
+            "bulge_m": float,              # Earth bulge at the knife edge (0 if earth_bulge=False)
+            "earth_bulge_applied": bool,
+            "num_points": int,             # samples requested for this path
+            "diagnostics": dict,           # see dem_path_diagnostics(): coverage, highest point...
             "profile": list,               # the raw sampled profile (see
                                             # extract_elevation_profile)
         }
@@ -307,7 +357,7 @@ def calculate_knife_edge_diffraction(es_lat, es_lon, es_height_m,
 
     guard_m = _ENDPOINT_GUARD_FRACTION * total_dist_m
 
-    best = None  # (nu, h, d1_m, d2_m, lat, lon)
+    best = None  # (nu, h, d1_m, d2_m, lat, lon, bulge_m)
     for p in profile[1:-1]:
         if p["elevation_m"] is None:
             continue
@@ -320,12 +370,13 @@ def calculate_knife_edge_diffraction(es_lat, es_lon, es_height_m,
 
         frac = d1_m / total_dist_m
         los_height = es_abs_height + (target_abs_height - es_abs_height) * frac
-        h = p["elevation_m"] - los_height
+        bulge_m = earth_bulge_m(d1_m, d2_m, k_factor) if earth_bulge else 0.0
+        h = p["elevation_m"] + bulge_m - los_height
 
         nu = h * math.sqrt((2.0 / wavelength_m) * (1.0 / d1_m + 1.0 / d2_m))
 
         if best is None or nu > best[0]:
-            best = (nu, h, d1_m, d2_m, p["lat"], p["lon"])
+            best = (nu, h, d1_m, d2_m, p["lat"], p["lon"], bulge_m)
 
     if best is None:
         raise DiffractionUnavailable(
@@ -333,7 +384,7 @@ def calculate_knife_edge_diffraction(es_lat, es_lon, es_height_m,
             "evaluate terrain diffraction."
         )
 
-    nu, h, d1_m, d2_m, obs_lat, obs_lon = best
+    nu, h, d1_m, d2_m, obs_lat, obs_lon, bulge_at_edge_m = best
 
     if nu > NU_CLEAR_LOS_THRESHOLD:
         j_nu = 6.9 + 20.0 * math.log10(math.sqrt((nu - 0.1) ** 2 + 1.0) + nu - 0.1)
@@ -351,8 +402,108 @@ def calculate_knife_edge_diffraction(es_lat, es_lon, es_height_m,
         "obstruction_lon": obs_lon,
         "clear_line_of_sight": nu <= NU_CLEAR_LOS_THRESHOLD,
         "wavelength_m": wavelength_m,
+        "bulge_m": bulge_at_edge_m,
+        "earth_bulge_applied": bool(earth_bulge),
+        "num_points": int(num_points),
+        "diagnostics": dem_path_diagnostics(profile),
         "profile": profile,
     }
+
+
+def dem_path_diagnostics(profile):
+    """Summary of the DEM along one sampled path (never raises).
+
+    Returns {"n": samples, "n_valid": samples with a DEM value, "spacing_km", "max_elev_m",
+    "max_at_km" (distance of the highest sample from the earth station), "es_elev_m",
+    "target_elev_m", "first_valid_km", "last_valid_km"}. Elevation keys are None when no
+    sample has data."""
+    n = len(profile or [])
+    out = {"n": n, "n_valid": 0, "spacing_km": None, "max_elev_m": None, "max_at_km": None,
+           "es_elev_m": None, "target_elev_m": None, "first_valid_km": None, "last_valid_km": None}
+    if n < 2:
+        return out
+    out["spacing_km"] = profile[-1]["distance_km"] / (n - 1)
+    valid = [p for p in profile if p.get("elevation_m") is not None]
+    out["n_valid"] = len(valid)
+    if valid:
+        top = max(valid, key=lambda p: p["elevation_m"])
+        out["max_elev_m"], out["max_at_km"] = top["elevation_m"], top["distance_km"]
+        out["es_elev_m"], out["target_elev_m"] = valid[0]["elevation_m"], valid[-1]["elevation_m"]
+        out["first_valid_km"], out["last_valid_km"] = valid[0]["distance_km"], valid[-1]["distance_km"]
+    return out
+
+
+def validate_dem(dem_path, es_lat=None, es_lon=None):
+    """Check a DEM GeoTIFF BEFORE it is used for the diffraction recheck.
+
+    Catches the silent failure modes that would otherwise produce plausible but wrong numbers:
+    missing / unreadable file, a CRS other than EPSG:4326 (the sampler assumes lon/lat degrees),
+    an 8-bit raster (heights clipped to 0-255 m), no declared nodata value (void cells such as
+    -32768 / -9999 would be read as terrain), the earth station outside the raster, and a
+    nodata / implausible elevation at the station itself.
+
+    Returns {"ok": bool, "errors": [...], "warnings": [...], "info": {...}}. ``ok`` is False only
+    when the DEM cannot be used at all (errors); warnings are advisory. Never raises."""
+    out = {"ok": True, "errors": [], "warnings": [], "info": {}}
+    if rasterio is None or Window is None:
+        out["ok"] = False
+        out["errors"].append("rasterio is not installed (`pip install rasterio`) - the DEM cannot be read.")
+        return out
+    if not dem_path or not os.path.isfile(str(dem_path)):
+        out["ok"] = False
+        out["errors"].append(f"DEM file not found: {dem_path!r}")
+        return out
+    try:
+        with rasterio.open(dem_path) as src:
+            b = src.bounds
+            dtype = str(src.dtypes[0])
+            out["info"] = {"path": str(dem_path), "crs": str(src.crs), "width": src.width,
+                           "height": src.height, "res": tuple(src.res), "dtype": dtype,
+                           "nodata": src.nodata,
+                           "bounds": (b.left, b.bottom, b.right, b.top)}
+            if src.crs is None:
+                out["warnings"].append("DEM has no CRS; it is assumed to be EPSG:4326 (lon/lat degrees).")
+            elif src.crs.to_epsg() != 4326:
+                out["errors"].append(f"DEM CRS is {src.crs} - the diffraction sampler needs EPSG:4326 "
+                                     "(lon/lat degrees). Reproject the DEM first.")
+            if dtype in ("uint8", "int8"):
+                out["warnings"].append("8-bit DEM: heights are clipped to 0-255 m - mountains cannot be represented.")
+            if src.nodata is None:
+                # No nodata declared: look for void-like cells in a decimated read (cheap even for
+                # a large DEM). The sampler also rejects any value below VOID_FLOOR_M, so voids can
+                # never be read as terrain; this only tells the user whether the file has any.
+                try:
+                    a = src.read(1, out_shape=(max(1, src.height // 20), max(1, src.width // 20)))
+                    n_void = int((a < VOID_FLOOR_M).sum())
+                    out["info"]["void_like_cells_sampled"] = n_void
+                    if n_void:
+                        out["warnings"].append(
+                            f"No nodata value declared and {n_void} void-like cells (< {VOID_FLOOR_M:.0f} m) "
+                            "were found in a sampled read. They are ignored by the sampler, but a path "
+                            "crossing them has no terrain data there.")
+                except Exception:  # noqa: BLE001 - the check is advisory
+                    out["warnings"].append("No nodata value declared and the DEM could not be scanned "
+                                           "for void cells; values below "
+                                           f"{VOID_FLOOR_M:.0f} m are ignored by the sampler.")
+            if es_lat is not None and es_lon is not None:
+                inside = b.left <= es_lon <= b.right and b.bottom <= es_lat <= b.top
+                out["info"]["station_inside"] = inside
+                if not inside:
+                    out["warnings"].append("The earth station is outside the DEM coverage - every path "
+                                           "starts outside the raster and diffraction will be unavailable.")
+                else:
+                    v = _safe_read_dem(src, es_lon, es_lat)
+                    out["info"]["station_elev_m"] = v
+                    if v is None:
+                        out["warnings"].append("DEM value at the earth station is nodata.")
+                    elif v < -500 or v > 9000:
+                        out["warnings"].append(f"DEM value at the earth station is implausible ({v:.0f} m) - "
+                                               "check the DEM units / nodata.")
+    except Exception as e:  # noqa: BLE001 - validation must never raise
+        out["errors"].append(f"Could not open DEM {dem_path!r}: {e}")
+    if out["errors"]:
+        out["ok"] = False
+    return out
 
 
 if __name__ == "__main__":

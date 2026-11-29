@@ -1,0 +1,13 @@
+{
+	"folders": [
+		{
+			"name": "horizon_debug",
+			"path": "../../../Downloads/horizon_debug/horizon_debug"
+		},
+		{
+			"name": "Link_Budget_App",
+			"path": "."
+		}
+	],
+	"settings": {}
+}

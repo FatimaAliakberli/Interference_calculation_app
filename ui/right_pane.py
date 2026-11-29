@@ -58,6 +58,8 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from nicegui import run, ui
 
+from core import border_export as bx
+from core import calculations
 from core import propagation_calculator as pc
 from ui.left_pane import _f, _section_title
 from ui.middle_pane import (
@@ -68,7 +70,15 @@ from ui.middle_pane import (
     result_for_frequency,
 )
 from ui.state import AppState, FrequencyResults, normalize_dem_path, resolve_dem_path
-from ui.step5_pane import _gt_at_azimuth, _profile_dh, params_for_frequency, run_coordination
+from ui.step5_pane import (
+    _download,
+    _format_bandwidth,
+    _gt_at_azimuth,
+    _profile_dh,
+    bandwidth_mismatch_factor_db,
+    params_for_frequency,
+    run_coordination,
+)
 
 try:  # matplotlib is only needed for the polar plot
     import matplotlib.pyplot as plt
@@ -79,6 +89,11 @@ try:  # border-distance lookup (Natural Earth download) - optional, manual km is
     from core import country_borders as borders
 except ImportError:  # pragma: no cover
     borders = None
+
+try:  # DEM sampling / validation for the terrain-diffraction recheck (deps are optional inside)
+    from core import terrain_diffraction as td
+except ImportError:  # pragma: no cover
+    td = None
 
 try:  # geodesic forward calc, only needed for the terrain-diffraction recheck
     from pyproj import Geod
@@ -94,6 +109,8 @@ TABLE_COLUMNS = [
     {"name": "required", "label": "Required dist (km)", "field": "required", "align": "right"},
     {"name": "border", "label": "Border dist (km)", "field": "border", "align": "right"},
     {"name": "in_ratio", "label": "I/N (dB)", "field": "in_ratio", "align": "right"},
+    {"name": "los_horizon", "label": "LOS Horizon (km)", "field": "los_horizon", "align": "right"},
+    {"name": "sph_earth_loss", "label": "Earth Curve Loss (dB)", "field": "sph_earth_loss", "align": "right"},
     {"name": "status", "label": "Status", "field": "status", "align": "left"},
 ]
 TABLE_ROW_SLOT = r"""
@@ -101,6 +118,52 @@ TABLE_ROW_SLOT = r"""
   <q-td v-for="col in props.cols" :key="col.name" :props="props">{{ col.value }}</q-td>
 </q-tr>
 """
+# Same tint mechanism for the Physical Reality Diagnostics table, driven by "_phys_bg".
+# PHYS_ROW_SLOT = r"""
+# <q-tr :props="props" :style="{ background: props.row._phys_bg }">
+#   <q-td v-for="col in props.cols" :key="col.name" :props="props">{{ col.value }}</q-td>
+# </q-tr>
+# """
+# PHYS_TABLE_COLUMNS = [
+#     {"name": "azimuth", "label": "Az (°)", "field": "azimuth", "align": "right"},
+#     {"name": "border", "label": "Border (km)", "field": "border", "align": "right"},
+#     {"name": "reg_in", "label": "Regulatory I/N (dB)", "field": "reg_in", "align": "right"},
+#     {"name": "earth_loss", "label": "Earth Curve Loss (dB)", "field": "earth_loss", "align": "right"},
+#     {"name": "phys_in", "label": "Physical I/N (dB)", "field": "phys_in", "align": "right"},
+#     {"name": "phys_status", "label": "Physical Status", "field": "phys_status", "align": "left"},
+# ]
+# PHYS_PASS = "PASS (blocked by Earth)"
+# PHYS_FAIL = "STILL FAIL"
+# PHYS_NA = "N/A"
+# DEM diagnostics table (one line per azimuth that went through the diffraction recheck).
+DEM_DIAG_COLUMNS = [
+    {"name": "azimuth", "label": "Az (°)", "field": "azimuth", "align": "right"},
+    {"name": "border", "label": "Border (km)", "field": "border", "align": "right"},
+    {"name": "coverage", "label": "DEM samples valid/total", "field": "coverage", "align": "right"},
+    {"name": "spacing", "label": "Spacing (km)", "field": "spacing", "align": "right"},
+    {"name": "max_elev", "label": "Highest terrain (m @ km)", "field": "max_elev", "align": "right"},
+    {"name": "nu", "label": "Knife-edge ν", "field": "nu", "align": "right"},
+    {"name": "h", "label": "h above LoS (m)", "field": "h", "align": "right"},
+    {"name": "d1", "label": "Edge at d1 (km)", "field": "d1", "align": "right"},
+    {"name": "bulge", "label": "Earth bulge (m)", "field": "bulge", "align": "right"},
+    {"name": "loss", "label": "Diffraction loss (dB)", "field": "loss", "align": "right"},
+    {"name": "status", "label": "Status", "field": "status", "align": "left"},
+]
+
+# Notices shown in the right pane (README section 9, items 2 and 4).
+NOTICE_FAIL_MEANING = (
+    "A FAIL means the coordination contour reaches the border. This is expected by construction: "
+    "the I/N limit and the contour both derive from Pr(p), so a border inside the contour fails "
+    "automatically. Only the terrain-diffraction recheck (ITU-R P.526) or a mitigation below can "
+    "change it."
+)
+NOTICE_RECONSTRUCTED = (
+    "⚠ Some propagation equations were reconstructed from a damaged copy of RR Appendix 7 and have "
+    "not been independently verified (dmin / Eq. 12-18, Eq. 44 dt, Eq. 74 rain height, "
+    "dmax2 = √(17000·hR)). Do not use for regulatory filings without validating against the "
+    "official ITU-R RR Appendix 7 text."
+)
+
 BG_PASS = "rgba(76, 175, 80, 0.22)"
 BG_FAIL = "rgba(244, 67, 54, 0.22)"
 
@@ -195,6 +258,18 @@ def effective_status(row: Dict[str, Any]) -> str:
     return base
 
 
+# def _physical_reality(in_result: Optional[Dict[str, Any]], earth_loss_db: Optional[float],
+#                       limit_db: Optional[float]) -> Tuple[Optional[float], str]:
+#     """(physical I/N in dB, physical status). Physical I/N = regulatory I/N minus the
+#     spherical-Earth diffraction loss. ("N/A" when I/N, earth loss or limit is missing.)
+#     Diagnostic only: it never changes the regulatory status."""
+#     if (not in_result or "IN_ratio_dB" not in in_result
+#             or earth_loss_db is None or limit_db is None):
+#         return None, PHYS_NA
+#     physical_in_db = in_result["IN_ratio_dB"] - earth_loss_db
+#     return physical_in_db, (PHYS_PASS if physical_in_db <= limit_db else PHYS_FAIL)
+
+
 def _find_borders(lat: float, lon: float, azimuths: List[float], home_country: str,
                   manual_km: Dict[Any, Any]) -> Tuple[Dict[float, Optional[float]], Optional[str]]:
     """Distance to the nearest foreign border per azimuth. Falls back to the user's manual
@@ -213,7 +288,8 @@ def _find_borders(lat: float, lon: float, azimuths: List[float], home_country: s
 def _analyze_rows(params: Dict[str, Any], contour: List[Tuple[float, float]],
                   border_km_by_az: Dict[float, Optional[float]], gt_by_az: Dict[float, float],
                   gt_default: Optional[float], pt: float, gx: float, te: float, b: float,
-                  limit: float, diff_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+                  limit: float, diff_cfg: Dict[str, Any],
+                  path_by_az: Optional[Dict[float, Dict[str, float]]] = None) -> List[Dict[str, Any]]:
     """I/N at the border for every azimuth whose required distance reaches the border.
 
     Same rows as Streamlit Step 7 ("limit_db" and "diffraction_result" included, which the
@@ -221,6 +297,9 @@ def _analyze_rows(params: Dict[str, Any], contour: List[Tuple[float, float]],
     """
     rows: List[Dict[str, Any]] = []
     lat, lon = params["latitude"], params["longitude"]
+    path_by_az = path_by_az or {}
+    n0_val = _f(params.get("N0"), 0.0)
+    n0_override = n0_val if n0_val > 0 else None
     for az, required_km in contour:
         border_km = border_km_by_az.get(az)
         gt_alpha = gt_by_az.get(float(az), gt_default)
@@ -232,26 +311,49 @@ def _analyze_rows(params: Dict[str, Any], contour: List[Tuple[float, float]],
             try:
                 if gt_alpha is None:
                     raise ValueError("no Gt available for this azimuth")
-                eps_h, dh = _horizon_at(params, az)
-                in_row = pc.calculate_IN_at_distance(
+                # Per-azimuth values from the Step 5 diagnostics (same ones the contour used);
+                # fall back to the global parameters / horizon profile when missing.
+                pv = path_by_az.get(float(az)) or {}
+                eps_h_fb, dh_fb = _horizon_at(params, az)
+                eps_h = pv["eps_h"] if pv.get("eps_h") is not None else eps_h_fb
+                dh = pv["dh"] if pv.get("dh") is not None else dh_fb
+                dtm_az = pv["dtm"] if pv.get("dtm") is not None else params["dtm"]
+                dlm_az = pv["dlm"] if pv.get("dlm") is not None else params.get("dlm", 0.0)
+                dc_az = pv["dc"] if pv.get("dc") is not None else params.get("dc", 0.0)
+                in_kwargs = dict(
                     Pt=pt, Gt_dBi=gt_alpha, Gx_dBi=gx, Te_K=te, B_Hz=b,
                     distance_km=border_km, frequency_GHz=params["frequency_GHz"],
                     p_percent=params["p_percent"], zone=params["zone"],
-                    dtm_km=params["dtm"], dlm_km=params.get("dlm", 0.0),
+                    dtm_km=dtm_az, dlm_km=dlm_az,
                     is_transmitter=params["is_transmitter"], latitude_deg=lat,
-                    dc_km=params.get("dc", 0.0),
-                    horizon_elevation_deg=eps_h, horizon_distance_km=dh)
+                    dc_km=dc_az,
+                    horizon_elevation_deg=eps_h, horizon_distance_km=dh,
+                    N0_override=n0_override)
+                # Status basis: AP7 S3 Lpred WITH site shielding Ah (same model as the contour).
+                in_row = pc.calculate_IN_at_distance(**in_kwargs)
 
                 # ITU-R P.526 terrain-diffraction recheck, FAIL azimuths only.
                 if in_row["IN_ratio_dB"] > limit and diff_cfg.get("enabled") and _GEOD is not None:
                     b_lon, b_lat, _ = _GEOD.fwd(lon, lat, az, border_km * 1000.0)
+                    # DEM diffraction models the terrain, so use the base loss WITHOUT Ah
+                    # to avoid counting the site shielding twice.
+                    base_noAh = pc.calculate_IN_at_distance(
+                        **in_kwargs, apply_site_shielding=False)["L_path_dB"]
                     calc = pc.calculate_path_loss_with_diffraction(
                         frequency_GHz=params["frequency_GHz"], distance_km=border_km,
                         latitude_deg=lat, es_lat=lat, es_lon=lon,
                         es_height_m=diff_cfg["es_height_m"],
                         target_lat=b_lat, target_lon=b_lon,
                         target_height_m=diff_cfg["target_height_m"],
-                        dem_path=diff_cfg["dem_path"])
+                        dem_path=diff_cfg["dem_path"],
+                        num_points=int(diff_cfg.get("num_points") or 100),
+                        base_loss_override_dB=base_noAh)
+                    det = calc.get("diffraction_detail") or {}
+                    # Compact knife-edge record (no raw profile: rows are autosaved / exported).
+                    detail = ({k: det.get(k) for k in ("nu", "h_m", "d1_km", "d2_km", "bulge_m",
+                                                      "earth_bulge_applied", "num_points",
+                                                      "diagnostics", "obstruction_lat",
+                                                      "obstruction_lon")} if det else None)
                     adj_I = pt + gt_alpha + gx - calc["L_path_dB"]
                     adj_IN = adj_I - in_row["N_dBW"]
                     diffraction_result = {
@@ -264,15 +366,43 @@ def _analyze_rows(params: Dict[str, Any], contour: List[Tuple[float, float]],
                         "adjusted_IN_ratio_dB": adj_IN,
                         "adjusted_status": "PASS" if adj_IN <= limit else "FAIL",
                         "border_lat": b_lat, "border_lon": b_lon,
+                        "detail": detail,
                     }
             except Exception as e:  # noqa: BLE001 - one bad azimuth must not kill the table
                 in_row = {"error": str(e)}
+        if in_row and "error" not in in_row:
+            # Shown later (table columns unchanged for now): mechanism, Ah, A1, A2.
+            for k in ("mechanism", "Ah", "A1", "A2"):
+                in_row.setdefault(k, None)
 
-        rows.append({
+        # ADDITIVE DIAGNOSTIC (ITU-R P.526-16 S3.2): smooth spherical-Earth diffraction at the
+        # border. Does not feed into I/N, status or the regulatory contour.
+        spherical_earth_loss_db: Optional[float] = None
+        los_horizon_km: Optional[float] = None
+        if border_km is not None and border_km > 0:
+            try:
+                diff_result = pc.calculate_spherical_earth_diffraction(
+                    distance_km=border_km,
+                    frequency_ghz=params["frequency_GHz"],
+                    h1_m=diff_cfg["es_height_m"],
+                    h2_m=diff_cfg["target_height_m"],
+                )
+                spherical_earth_loss_db = diff_result["loss_db"]
+                los_horizon_km = diff_result["d_los_km"]
+            except Exception:  # noqa: BLE001 - diagnostic must never break the table
+                pass
+
+        row = {
             "azimuth_deg": az, "required_km": required_km, "border_km": border_km,
             "overlap": overlap, "Gt_alpha_dBi": gt_alpha, "in_result": in_row,
             "limit_db": limit, "diffraction_result": diffraction_result,
-        })
+        }
+        row["spherical_earth_loss_db"] = spherical_earth_loss_db
+        row["los_horizon_km"] = los_horizon_km
+        # # PHYSICAL REALITY DIAGNOSTIC: regulatory I/N minus the Earth-curve loss.
+        # row["physical_in_db"], row["physical_status"] = _physical_reality(
+        #     in_row, spherical_earth_loss_db, limit)
+        rows.append(row)
     return rows
 
 
@@ -281,14 +411,21 @@ def _gt_map(diag: Optional[List[Dict[str, Any]]]) -> Dict[float, float]:
     return {float(d["azimuth"]): d["gt"] for d in (diag or []) if d.get("gt") is not None}
 
 
+def _path_map(diag: Optional[List[Dict[str, Any]]]) -> Dict[float, Dict[str, Any]]:
+    """{azimuth: {"dtm","dlm","dc","eps_h","dh"}} from the Step 5 per-azimuth diagnostics."""
+    keys = ("dtm", "dlm", "dc", "eps_h", "dh")
+    return {float(d["azimuth"]): {k: d.get(k) for k in keys} for d in (diag or [])
+            if d.get("azimuth") is not None}
+
+
 def _border_analysis_worker(params, contour, gt_by_az, gt_default, pt, gx, te, b, limit,
-                            home_country, manual_km, diff_cfg) -> Dict[str, Any]:
+                            home_country, manual_km, diff_cfg, path_by_az=None) -> Dict[str, Any]:
     """'Analyze borders': look up the border distances, then build the rows."""
     azimuths = [az for az, _ in contour]
     border_km, warning = _find_borders(params["latitude"], params["longitude"], azimuths,
                                        home_country, manual_km)
     rows = _analyze_rows(params, contour, border_km, gt_by_az, gt_default, pt, gx, te, b,
-                         limit, diff_cfg)
+                         limit, diff_cfg, path_by_az)
     return {"rows": rows, "warning": warning}
 
 
@@ -301,7 +438,7 @@ def _mitigation_worker(params, pt, gt, gr, pr_p, geometry, gx, te, b, limit,
         return {"ok": False, "out": out, "rows": None}
     contour = combine_contours(out["profile"], out["mode2"]) or out["profile"]
     rows = _analyze_rows(params, contour, border_km_by_az, _gt_map(out["diag"]), gt, pt, gx,
-                         te, b, limit, diff_cfg)
+                         te, b, limit, diff_cfg, _path_map(out["diag"]))
     return {"ok": True, "out": out, "rows": rows}
 
 
@@ -328,18 +465,130 @@ def _diff_cfg(state: AppState) -> Dict[str, Any]:
         "es_height_m": _f(d.get("s8_es_height_m"), 10.0),
         "target_height_m": _f(d.get("s8_target_height_m"), 0.0),
         "dem_path": state.border.effective_dem_path,   # sentinel -> real bundled path
+        # DEM samples per path (UI control, 50 ... 500). The Earth bulge is always applied.
+        "num_points": (td.clamp_num_points(d.get("s8_num_points"))
+                       if td is not None else 100),
     }
 
 
-def _limit_for(state: AppState, pr_p: Optional[float]) -> Optional[float]:
+def _limit_for(state: AppState, pr_p: Optional[float], te: Optional[float] = None,
+               b: Optional[float] = None) -> Optional[float]:
     """I/N limit for one frequency: the manual limit, else Pr(p) - N with that frequency's
     own Pr(p) and the Step 3 Te / B."""
     if state.drafts.get("s8_limit_manual_on"):
         return _f(state.drafts.get("s8_limit_manual"))
     wr = state.wizard_results
-    if pr_p is None or wr.final_te is None or wr.final_b is None:
+    te = wr.final_te if te is None else te      # per-frequency victim Te / B when given
+    b = wr.final_b if b is None else b
+    if pr_p is None or te is None or b is None:
         return None
-    return float(pc.calculate_IN_ratio(pr_p, wr.final_te, wr.final_b)["IN_ratio_dB"])
+    return float(pc.calculate_IN_ratio(pr_p, te, b)["IN_ratio_dB"])
+
+
+def _base_bw_reduction_db(state: AppState) -> float:
+    """ITU bandwidth mismatch correction (dB, <= 0) Step 5 applied to the base frequency's Pt;
+    0.0 when none was applied (or Step 5 has not run)."""
+    v = state.step5_inputs.base_bw_reduction_db
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    return v if (v == v and v < 0.0) else 0.0
+
+
+def _bw_info(state: AppState, fr: Optional[FrequencyResults]) -> Optional[Dict[str, Any]]:
+    """Bandwidth mismatch data of one frequency, read from the inputs Step 5 calculated it with.
+    None when Step 5 has not produced a result for it. ``kind`` is one of
+    'reduced' (interferer narrower: Pt lowered), 'wider' (factor >= 0: shown, not applied),
+    'missing' (a bandwidth is unknown: no correction)."""
+    inp = fr.mode1_result.get("inputs") if (fr is not None and isinstance(fr.mode1_result, dict)) else None
+    if not inp:
+        return None
+    bi, bv = inp.get("interferer_bandwidth_hz"), inp.get("victim_bandwidth_hz")
+    factor = inp.get("bw_factor_db")
+    if factor is None:                       # results saved before the factor was stored
+        factor = bandwidth_mismatch_factor_db(bi, bv)
+    applied = inp.get("bw_reduction_db")
+    pt_eff = inp.get("pt")
+    pt_orig = inp.get("pt_before_bw_dbw")
+    if pt_orig is None and pt_eff is not None:
+        pt_orig = float(pt_eff) - (float(applied) if applied is not None else 0.0)
+    kind = "missing" if factor is None else ("reduced" if applied is not None else "wider")
+
+    stale = False                            # Step 3's victim B changed after Step 5 ran
+    fb = state.wizard_results.final_b
+    if inp.get("is_base") and fb and bv and abs(float(bv) - float(fb)) > 1e-9 * max(float(fb), 1.0):
+        stale = True
+    return {"kind": kind, "bi": bi, "bv": bv, "factor": factor, "applied": applied,
+            "pt_orig": pt_orig, "pt_eff": pt_eff, "source": inp.get("victim_bw_source"),
+            "beam": inp.get("beam_name"), "note": inp.get("bw_note"), "stale": stale,
+            "is_base": bool(inp.get("is_base"))}
+
+
+def _bw_message(info: Dict[str, Any]) -> Tuple[str, str]:
+    """(text, quasar colour class) explaining what the factor does to the result."""
+    bi = _format_bandwidth(info["bi"]) if info["bi"] else "unknown"
+    bv = _format_bandwidth(info["bv"]) if info["bv"] else "unknown"
+    if info["kind"] == "reduced":
+        return (f"Your occupied bandwidth ({bi}) is narrower than the victim's reference bandwidth "
+                f"({bv}), so only a slice of the victim receiver is hit. Pt is lowered by "
+                f"{abs(info['applied']):.2f} dB for this calculation → lower I/N at the border, a "
+                "smaller contour and fewer FAIL azimuths.", "text-positive")
+    if info["kind"] == "wider":
+        return (f"Your occupied bandwidth ({bi}) is wider than (or equal to) the victim's reference "
+                f"bandwidth ({bv}). The factor is {info['factor']:+.2f} dB, shown for information: "
+                "Pt is NOT increased, so there is no bandwidth credit and the result is unchanged "
+                "(this does not help reduce FAILs).", "text-warning")
+    why = info["note"] or "a bandwidth is missing"
+    return (f"No bandwidth correction: {why}.", "text-grey-7")
+
+
+def _render_bw_card(state: AppState, fr: Optional[FrequencyResults], compact: bool) -> None:
+    """The bandwidth mismatch factor of one frequency, always visible above its plot."""
+    info = _bw_info(state, fr)
+    if info is None:
+        return
+    text, cls = _bw_message(info)
+    with ui.card().classes("w-full").props("flat bordered"):
+        with ui.row().classes("w-full items-baseline justify-between no-wrap"):
+            ui.label("Bandwidth mismatch factor").classes("text-subtitle2 text-weight-medium")
+            if info["factor"] is not None:
+                ui.label(f"{info['factor']:+.2f} dB" + ("  (applied)" if info["kind"] == "reduced" else
+                                                          "  (not applied)")) \
+                    .classes(("text-h6 " if not compact else "text-subtitle1 ") + cls)
+            else:
+                ui.label("n/a").classes("text-h6 text-grey-7")
+        ui.label(f"B interferer = {_format_bandwidth(info['bi']) if info['bi'] else '—'}"
+                 + (f" (beam {info['beam']})" if info["beam"] else "")
+                 + f"   ·   B victim = {_format_bandwidth(info['bv']) if info['bv'] else '—'}"
+                 + (f" ({info['source']})" if info["source"] else "")).classes("text-caption")
+        if info["factor"] is not None:
+            ui.label("10·log₁₀(B interferer / B victim) = "
+                     f"{info['factor']:+.2f} dB").classes("text-caption text-grey-7")
+        if info["pt_eff"] is not None:
+            same = info["pt_orig"] is None or abs(float(info["pt_orig"]) - float(info["pt_eff"])) < 1e-9
+            ui.label(f"Pt used: {float(info['pt_eff']):.2f} dBW"
+                     + ("" if same else f"  (original {float(info['pt_orig']):.2f} dBW "
+                                          f"{float(info['pt_eff']) - float(info['pt_orig']):+.2f} dB)")) \
+                .classes("text-caption text-weight-medium")
+        ui.label(text).classes("text-caption " + cls)
+        if info["stale"]:
+            ui.label("⚠ The victim bandwidth in Step 3 changed after Step 5 ran — run Step 5 again "
+                     "to update this factor.").classes("text-caption text-negative")
+
+
+def _bw_one_liner(state: AppState, label: str, fr: Optional[FrequencyResults]) -> Optional[Tuple[str, str]]:
+    info = _bw_info(state, fr)
+    if info is None:
+        return None
+    if info["factor"] is None:
+        return f"{label}: bandwidth mismatch n/a — Pt used unchanged.", "text-grey-7"
+    pt = f"{float(info['pt_eff']):.2f} dBW" if info["pt_eff"] is not None else "—"
+    if info["kind"] == "reduced":
+        return (f"{label}: bandwidth mismatch {info['factor']:+.2f} dB applied → Pt used {pt} "
+                "(lower power, lower I/N).", "text-positive")
+    return (f"{label}: bandwidth mismatch {info['factor']:+.2f} dB (interferer wider) — not applied, "
+            f"Pt used {pt}.", "text-warning")
 
 
 def _frequency_context(state: AppState, fr: FrequencyResults) -> Dict[str, Any]:
@@ -351,13 +600,19 @@ def _frequency_context(state: AppState, fr: FrequencyResults) -> Dict[str, Any]:
     base = dict(state.step5_inputs.ppd_params)
     inp = fr.mode1_result.get("inputs") if isinstance(fr.mode1_result, dict) else None
     if not inp or inp.get("is_base"):
-        return {"params": base, "pt": float(wr.pt), "gt": wr.gt, "gx": float(wr.gr),
-                "pr_p": float(wr.pr_p)}
+        # Step 2 Pt plus the bandwidth correction Step 5 applied to this frequency, so the
+        # border analysis matches the Step 5 run (and follows any Step 8 Pt mitigation).
+        return {"params": base, "pt": float(wr.pt) + _base_bw_reduction_db(state), "gt": wr.gt,
+                "gx": float(wr.gr), "pr_p": float(wr.pr_p),
+                "te": wr.final_te, "b": wr.final_b}
     gx = inp.get("gx") if inp.get("gx") is not None else inp.get("gr")
     params = params_for_frequency(base, inp.get("frequency_ghz", fr.frequency_ghz),
                                   fr.direction, inp.get("gx"))
     return {"params": params, "pt": float(inp["pt"]), "gt": inp.get("gt_default"),
-            "gx": float(gx if gx is not None else wr.gr), "pr_p": float(inp["pr_p"])}
+            "gx": float(gx if gx is not None else wr.gr), "pr_p": float(inp["pr_p"]),
+            # Te / B of the SAME table row as this frequency's Pr(p); Step 3's only as fallback
+            "te": inp.get("victim_te") if inp.get("victim_te") is not None else wr.final_te,
+            "b": inp.get("victim_b") if inp.get("victim_b") is not None else wr.final_b}
 
 
 def _multi_border_worker(jobs: List[Dict[str, Any]], home_country: str,
@@ -376,8 +631,37 @@ def _multi_border_worker(jobs: List[Dict[str, Any]], home_country: str,
                                                home_country, manual_km)
         border_km, warning = borders_cache[key]
         rows = _analyze_rows(params, contour, border_km, job["gt_by_az"], job["gt_default"],
-                             job["pt"], job["gx"], job["te"], job["b"], job["limit"], job["diff_cfg"])
+                             job["pt"], job["gx"], job["te"], job["b"], job["limit"], job["diff_cfg"],
+                             job.get("path_by_az"))
         out[job["idx"]] = {"rows": rows, "warning": warning}
+    return out
+
+
+def _fmt(v: Any, nd: int = 1) -> Optional[str]:
+    return None if v is None else f"{v:.{nd}f}"
+
+
+def _dem_diag_table_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Rows of the DEM diagnostics table for the azimuths that went through the diffraction recheck."""
+    out: List[Dict[str, Any]] = []
+    for r in bx.rows_with_dem_diagnostics(rows, effective_status):
+        dg = bx.dem_diagnostics(r) or {}
+        status = effective_status(r)
+        base = {"azimuth": r["azimuth_deg"], "border": _fmt(r.get("border_km")), "status": status,
+                "_bg": BG_FAIL if status == "FAIL" else BG_PASS}
+        if not dg.get("available"):
+            base.update({"coverage": "unavailable", "spacing": None, "max_elev": dg.get("warning"),
+                         "nu": None, "h": None, "d1": None, "bulge": None, "loss": None})
+        else:
+            mx = (f"{dg['max_elev_m']:.0f} @ {dg['max_at_km']:.1f}"
+                  if dg.get("max_elev_m") is not None and dg.get("max_at_km") is not None else None)
+            base.update({
+                "coverage": (dg["coverage"] or "") + (" ⚠" if dg.get("partial_coverage") else ""),
+                "spacing": _fmt(dg.get("spacing_km"), 2), "max_elev": mx,
+                "nu": _fmt(dg.get("nu"), 2), "h": _fmt(dg.get("h_m"), 1),
+                "d1": _fmt(dg.get("d1_km"), 1), "bulge": _fmt(dg.get("bulge_m"), 1),
+                "loss": _fmt(dg.get("loss_db"), 1)})
+        out.append(base)
     return out
 
 
@@ -386,14 +670,33 @@ def _table_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     for r in rows:
         status = effective_status(r)
         in_res = r.get("in_result")
+        # # Rows stored by an older analysis may lack the physical keys: derive them then.
+        # if "physical_status" in r:
+        #     phys_in, phys_status = r.get("physical_in_db"), r["physical_status"]
+        # else:
+        #     phys_in, phys_status = _physical_reality(
+        #         in_res, r.get("spherical_earth_loss_db"), r.get("limit_db"))
         out.append({
             "azimuth": r["azimuth_deg"],
             "required": round(r["required_km"], 2),
             "border": round(r["border_km"], 2) if r["border_km"] is not None else None,
             "in_ratio": (round(in_res["IN_ratio_dB"], 2)
                          if in_res and "IN_ratio_dB" in in_res else None),
+            "los_horizon": (round(r["los_horizon_km"], 1)
+                            if r.get("los_horizon_km") is not None else None),
+            "sph_earth_loss": (round(r["spherical_earth_loss_db"], 1)
+                               if r.get("spherical_earth_loss_db") is not None else None),
             "status": status,
             "_bg": BG_FAIL if status == "FAIL" else BG_PASS if status.startswith("PASS") else "",
+            # # Physical Reality Diagnostics (secondary table)
+            # "reg_in": (round(in_res["IN_ratio_dB"], 2)
+            #            if in_res and "IN_ratio_dB" in in_res else None),
+            # "earth_loss": (round(r["spherical_earth_loss_db"], 1)
+            #                if r.get("spherical_earth_loss_db") is not None else None),
+            # "phys_in": round(phys_in, 2) if phys_in is not None else None,
+            # "phys_status": phys_status,
+            # "_phys_bg": (BG_PASS if phys_status == PHYS_PASS
+            #              else BG_FAIL if phys_status == PHYS_FAIL else ""),
         })
     return out
 
@@ -420,6 +723,40 @@ def build_right_pane(state: AppState, on_map_refresh: MaybeAwaitable = None) -> 
     # Mitigation slider ranges, fixed when an analysis is run (cleared when it is invalidated).
     baseline: Dict[str, float] = {}
     busy = {"on": False, "pending": False}
+    dem_state: Dict[str, Any] = {"result": None}      # last DEM validation (core.terrain_diffraction.validate_dem)
+
+    def run_dem_check() -> Optional[Dict[str, Any]]:
+        """Validate the configured DEM against the station (fast: metadata + one pixel)."""
+        if td is None:
+            dem_state["result"] = {"ok": False, "errors": ["core.terrain_diffraction is not available."],
+                                   "warnings": [], "info": {}}
+        else:
+            p = state.step5_inputs.ppd_params or {}
+            dem_state["result"] = td.validate_dem(state.border.effective_dem_path,
+                                                  p.get("latitude"), p.get("longitude"))
+        dem_check_view.refresh()
+        return dem_state["result"]
+
+    @ui.refreshable
+    def dem_check_view() -> None:
+        r = dem_state["result"]
+        if r is None:
+            ui.label("DEM not checked yet - it is checked automatically when you press “Analyze borders”."
+                     ).classes("text-caption text-grey-7")
+            return
+        info = r.get("info") or {}
+        if info:
+            bits = [f"dtype {info.get('dtype')}", f"nodata {info.get('nodata')}", f"CRS {info.get('crs')}"]
+            if info.get("station_elev_m") is not None:
+                bits.append(f"station {info['station_elev_m']:.0f} m")
+            ui.label("DEM: " + ", ".join(bits)).classes("text-caption text-grey-7")
+        for msg in r.get("errors") or []:
+            ui.label("✖ " + msg).classes("text-caption text-negative")
+        for msg in r.get("warnings") or []:
+            ui.label("⚠ " + msg).classes("text-caption text-warning")
+        if r.get("ok") and not r.get("warnings"):
+            ui.label("✔ DEM looks usable (covers the station, no void cells found).").classes(
+                "text-caption text-positive")
 
     # ---- per-frequency cell: polar plot + I/N table --------------------------------------
     def render_plot(fr: Optional[FrequencyResults], compact: bool) -> None:
@@ -494,6 +831,66 @@ def build_right_pane(state: AppState, on_map_refresh: MaybeAwaitable = None) -> 
         ui.label("Limit: " + f"{rows[0]['limit_db']:.2f} dB. "
                  "“PASS (diffraction)” = FAIL on free space + gases, PASS with terrain diffraction."
                  ).classes("text-caption text-grey-7")
+        if n_fail:
+            ui.label(NOTICE_FAIL_MEANING).classes("text-caption text-grey-7")
+        f_tag = (f"_{fr.frequency_ghz:g}GHz" if fr is not None and getattr(fr, "frequency_ghz", None)
+                 else "")
+        ui.button("Download CSV", icon="download",
+                  on_click=lambda rows=rows, f_tag=f_tag: _download(
+                      bx.border_rows_to_csv(rows, effective_status),
+                      f"border_analysis{f_tag}.csv", "text/csv")
+                  ).props("flat dense no-caps color=primary")
+        render_dem_diagnostics(rows, compact)
+        # render_physical_diagnostics(rows, compact)
+
+    def render_dem_diagnostics(rows: List[Dict[str, Any]], compact: bool) -> None:
+        """Per-azimuth DEM coverage / highest point / knife-edge details of the diffraction recheck."""
+        diag_rows = _dem_diag_table_rows(rows)
+        if not diag_rows:
+            return
+        with ui.expansion(f"DEM diagnostics ({len(diag_rows)} azimuth(s) rechecked)",
+                          icon="terrain").classes("w-full"):
+            t = ui.table(columns=DEM_DIAG_COLUMNS, rows=diag_rows, row_key="azimuth",
+                         pagination=6 if compact else 10).props("dense flat bordered").classes("w-full")
+            t.add_slot("body", TABLE_ROW_SLOT)
+            n_part = sum(1 for r in diag_rows if str(r["coverage"]).endswith("⚠"))
+            n_unav = sum(1 for r in diag_rows if r["coverage"] == "unavailable")
+            if n_unav:
+                ui.label(f"Diffraction was unavailable on {n_unav} azimuth(s) (see the status column "
+                         "and “Check DEM”): those stay FAIL.").classes("text-caption text-warning")
+            if n_part:
+                ui.label(f"⚠ On {n_part} azimuth(s) the DEM does not cover the whole path: samples "
+                         "outside it are ignored and the nearest valid sample is used as the far end."
+                         ).classes("text-caption text-warning")
+            ui.label("ν and h include the Earth bulge d1·d2/(2·k·R), k = 4/3. Highest terrain is the "
+                     "highest DEM sample on the path (before the bulge).").classes("text-caption text-grey-7")
+
+    # def render_physical_diagnostics(rows: List[Dict[str, Any]], compact: bool) -> None:
+    #     """Additive diagnostic below the main table: regulatory-FAIL azimuths only, re-judged
+    #     after subtracting the spherical-Earth loss. Does not alter any regulatory status."""
+    #     fail_rows = [r for r in rows if effective_status(r) == "FAIL"]
+    #     if not fail_rows:
+    #         return
+    #     phys_rows = _table_rows(fail_rows)
+    #     n_total = len(phys_rows)
+    #     n_pass = sum(1 for r in phys_rows if r["phys_status"] == PHYS_PASS)
+    #     n_still = sum(1 for r in phys_rows if r["phys_status"] == PHYS_FAIL)
+    #     n_na = n_total - n_pass - n_still
+    #     ui.separator()
+    #     _section_title("Physical Reality Diagnostics")
+    #     banner = (f"Out of {n_total} regulatory FAIL azimuths: {n_pass} would physically PASS "
+    #               f"(blocked by Earth curvature), {n_still} would STILL FAIL physically.")
+    #     if n_na:
+    #         banner += f" ({n_na} without Earth-loss data.)"
+    #     tone = ("text-positive" if n_still == 0 and n_pass > 0
+    #             else "text-negative" if n_pass == 0 else "text-warning")
+    #     ui.label(banner).classes("text-caption " + tone)
+    #     phys_table = ui.table(columns=PHYS_TABLE_COLUMNS, rows=phys_rows, row_key="azimuth",
+    #                           pagination=6 if compact else 10).props("dense flat bordered").classes("w-full")
+    #     phys_table.add_slot("body", PHYS_ROW_SLOT)
+    #     ui.label("Physical I/N = regulatory I/N − spherical-Earth diffraction loss (ITU-R P.526 "
+    #              "§3.2). Diagnostic only; the regulatory PASS/FAIL above is unchanged."
+    #              ).classes("text-caption text-grey-7")
 
     @ui.refreshable
     def results_grid() -> None:
@@ -502,6 +899,7 @@ def build_right_pane(state: AppState, on_map_refresh: MaybeAwaitable = None) -> 
         for freq, cell in build_split_layout(freqs, state):
             with cell:
                 fr = result_for_frequency(state, freq)
+                _render_bw_card(state, fr, compact)
                 render_plot(fr, compact)
                 ui.separator()
                 _section_title("I/N at the border")
@@ -536,9 +934,14 @@ def build_right_pane(state: AppState, on_map_refresh: MaybeAwaitable = None) -> 
         d.setdefault("s8_diffraction_enabled", True)
         d.setdefault("s8_es_height_m", 10.0)
         d.setdefault("s8_target_height_m", 0.0)
+        d.setdefault("s8_num_points", 200)  # Raised from 100 to 200 for better accuracy on long paths
 
         ui.label(f"Derived I/N limit = Pr(p) − N = {wr.pr_p:.2f} dBW − ({derived['N_dBW']:.2f} dBW) "
                  f"= {derived['IN_ratio_dB']:.2f} dB").classes("text-caption")
+        for freq_t, fr_t in targets:        # the Pt each analysis uses already includes the factor
+            line = _bw_one_liner(state, frequency_label(state, freq_t), fr_t)
+            if line:
+                ui.label(line[0]).classes("text-caption " + line[1])
         with ui.row().classes("w-full items-center no-wrap"):
             ui.checkbox("Manual limit").bind_value(d, "s8_limit_manual_on")
             ui.number("I/N limit (dB)", format="%.2f").props("dense outlined") \
@@ -569,6 +972,16 @@ def build_right_pane(state: AppState, on_map_refresh: MaybeAwaitable = None) -> 
             ui.number("Border point height above ground (m)", min=0, format="%.1f") \
                 .props("dense outlined").classes("w-full") \
                 .bind_value(d, "s8_target_height_m").bind_enabled_from(d, "s8_diffraction_enabled")
+            ui.number("DEM samples per path (50-500)", min=50, max=500, step=50, value=200, format="%d") \
+                .props("dense outlined").classes("w-full") \
+                .bind_value(d, "s8_num_points").bind_enabled_from(d, "s8_diffraction_enabled") \
+                .tooltip("Higher values give more accurate knife-edge diffraction on long paths (>300km) but take slightly longer.")
+            ui.label("The Earth-curvature bulge (k = 4/3) is added to the terrain automatically."
+                     ).classes("text-caption text-grey-7")
+            with ui.row().classes("w-full items-center no-wrap"):
+                ui.button("Check DEM", icon="fact_check", on_click=run_dem_check) \
+                    .props("flat dense no-caps color=primary").bind_enabled_from(d, "s8_diffraction_enabled")
+            dem_check_view()
 
         analyze_btn = ui.button(
             "Analyze borders" if len(targets) == 1 else f"Analyze borders ({len(targets)} frequencies)",
@@ -583,21 +996,27 @@ def build_right_pane(state: AppState, on_map_refresh: MaybeAwaitable = None) -> 
             skipped: List[str] = []
             for freq, fr in targets_now:
                 ctx = _frequency_context(state, fr)
-                limit = _limit_for(state, ctx["pr_p"])
+                limit = _limit_for(state, ctx["pr_p"], ctx["te"], ctx["b"])
                 if limit is None:
                     skipped.append(frequency_label(state, freq))
                     continue
                 jobs.append({
                     "idx": len(jobs), "freq": freq, "fr": fr, "params": ctx["params"],
                     "contour": list(fr.active_contour()), "gt_by_az": _gt_map(fr.mode1_profile_diag),
-                    "gt_default": ctx["gt"], "pt": ctx["pt"], "gx": ctx["gx"],
-                    "te": float(wr.final_te), "b": float(wr.final_b), "limit": limit,
+                    "path_by_az": _path_map(fr.mode1_profile_diag),
+                    "gt_default": ctx["gt"], "pt": ctx["pt"], "gx": ctx["gx"], "pr_p": ctx["pr_p"],
+                    "te": float(ctx["te"]), "b": float(ctx["b"]), "limit": limit,
                     "diff_cfg": _diff_cfg(state)})
             if skipped:
                 ui.notify("No I/N limit for " + ", ".join(skipped) + " (Te, B and Pr(p) are needed).",
                           type="warning")
             if not jobs:
                 return
+            if d.get("s8_diffraction_enabled", True):       # DEM sanity check before the recheck
+                chk = run_dem_check()
+                if chk and (chk.get("errors") or chk.get("warnings")):
+                    ui.notify("DEM check: " + " ".join((chk.get("errors") or []) + (chk.get("warnings") or [])),
+                              type="negative" if chk.get("errors") else "warning", multi_line=True)
             analyze_btn.disable()
             note = ui.notification("Analyzing borders…", spinner=True, timeout=None)
             try:
@@ -610,6 +1029,11 @@ def build_right_pane(state: AppState, on_map_refresh: MaybeAwaitable = None) -> 
             finally:
                 note.dismiss()
                 analyze_btn.enable()
+            try:                                    # same table as debug_step8.py, in the log
+                from core import debug_report
+                debug_report.log_step9_report(jobs, out, bd.home_country, effective_status)
+            except Exception:  # noqa: BLE001 - a report must never break the analysis
+                pass
             warning: Optional[str] = None
             for j in jobs:
                 j["fr"].border_rows = out[j["idx"]]["rows"]
@@ -680,7 +1104,13 @@ def build_right_pane(state: AppState, on_map_refresh: MaybeAwaitable = None) -> 
                 return None
             g = dict(geometry)
             g["delta0"] = sat - float(es_lon)
-            g["d_over_lambda"] = diameter / wavelength if wavelength else dl_now
+            # D/lambda scales with the diameter RATIO (exactly dl_now when the slider is unchanged).
+            new_dl = dl_now * diameter / float(d_now) if d_now else dl_now
+            g["d_over_lambda"] = new_dl
+            # Gmax grows with the dish: +20*log10 of the D/lambda ratio (same efficiency).
+            # Before this fix only D/lambda changed, so a bigger dish got no main-lobe gain.
+            if geometry.get("gmax") is not None:
+                g["gmax"] = calculations.scale_gmax_for_d_over_lambda(geometry["gmax"], dl_now, new_dl)
             g["diameter"] = diameter
             if wavelength:
                 g["wavelength"] = wavelength
@@ -714,8 +1144,19 @@ def build_right_pane(state: AppState, on_map_refresh: MaybeAwaitable = None) -> 
                 except Exception as ex:  # noqa: BLE001
                     note = f"Could not recompute Gt(φ): {ex}"
             # Path loss and N do not depend on Pt / Gt / D, so reuse them.
-            i_new = pt_slider.value + gt_new + float(wr.gr) - worst["in_result"]["L_path_dB"]
+            i_new = (pt_slider.value + _base_bw_reduction_db(state) + gt_new + float(wr.gr)
+                     - worst["in_result"]["L_path_dB"])
             in_new = i_new - worst["in_result"]["N_dBW"]
+            bw_db = _base_bw_reduction_db(state)
+            if bw_db < 0.0:
+                ui.label(f"Bandwidth correction: {bw_db:.2f} dB on Pt → effective Pt "
+                         f"{pt_slider.value + bw_db:.2f} dBW (slider {pt_slider.value:.2f} dBW). "
+                         f"Positive effect: I/N and the contour are {abs(bw_db):.2f} dB lower "
+                         "than without it.").classes("text-caption text-positive")
+            else:
+                ui.label("Bandwidth correction: 0.00 dB (none applied"
+                         + (f" — {state.step5_inputs.base_bw_note}" if state.step5_inputs.base_bw_note else "")
+                         + ").").classes("text-caption text-grey-7")
             ui.label(f"Gt(φ) {gt_new:.2f} dBi  ·  I/N {in_new:.2f} dB "
                      f"({in_new - worst['in_result']['IN_ratio_dB']:+.2f})  ·  "
                      f"margin {limit - in_new:.2f} dB").classes("text-caption")
@@ -764,7 +1205,8 @@ def build_right_pane(state: AppState, on_map_refresh: MaybeAwaitable = None) -> 
         note = ui.notification("Recomputing contour with the mitigated parameters…", spinner=True, timeout=None)
         try:
             out = await run.io_bound(
-                _mitigation_worker, dict(state.step5_inputs.ppd_params), float(pt_val), float(wr.gt),
+                _mitigation_worker, dict(state.step5_inputs.ppd_params),
+                float(pt_val) + _base_bw_reduction_db(state), float(wr.gt),
                 float(wr.gr), float(wr.pr_p), geometry, float(wr.gr), float(wr.final_te),
                 float(wr.final_b), limit, border_km, _diff_cfg(state))
         except Exception as ex:  # noqa: BLE001
@@ -819,6 +1261,7 @@ def build_right_pane(state: AppState, on_map_refresh: MaybeAwaitable = None) -> 
     # ---- layout --------------------------------------------------------------------------------
     sync_combined_contour(state)
     with ui.column().classes("w-full gap-2"):
+        ui.label(NOTICE_RECONSTRUCTED).classes("text-caption text-warning")
         results_grid()
         ui.separator()
         _section_title("Border analysis")

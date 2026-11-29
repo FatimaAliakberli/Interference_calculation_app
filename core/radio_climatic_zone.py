@@ -1,176 +1,123 @@
 #!/usr/bin/env python3
 """
-Automated Radio-Climatic Zone Calculator.
-Extracts land/sea status, distance to coastline, and radio-climatic zone
-for earth station locations.
+Radio-climatic zone (A1 / A2) for a land earth station.
+
+Rule used (ITU-R P.2001 Table D.1 / RR Appendix 7 definition of A1 and A2):
+  A1 coastal land : land adjacent to the sea, up to 100 m altitude RELATIVE TO THE MEAN SEA OR
+                    WATER LEVEL, and at most 50 km from the nearest sea area.
+  A2 inland       : all other land.
+"Sea" = seas, oceans and other large bodies of water (circle of >= 100 km diameter) - the Natural
+Earth coastline includes the Caspian Sea, so it counts.  Zone B / C (a station that is itself at
+sea) is not handled here: the tool is meant for land stations.
+
+Public API is unchanged:  determine_radio_climatic_zone(lon, lat, alt, coastline_gdf, dem_path=None)
+                          -> (zone_code, zone_name, distance_to_coast_km)
 """
+from __future__ import annotations
+
+import math
+from typing import Optional, Tuple
+
 import geopandas as gpd
+import shapely
+from pyproj import CRS, Transformer
 from shapely.geometry import Point
-from pyproj import Geod
-import rasterio
-from rasterio.mask import mask
-import numpy as np
+from shapely.ops import nearest_points
+
+COASTAL_LIMIT_KM = 50.0       # max distance from the nearest sea for A1
+ALT_LIMIT_M = 100.0           # max altitude above the water level for A1 (300 ft = 91.44 m is the
+                              # ITU fallback when no precise 100 m data exist; not used by default)
+
+# Water surface of large inland seas whose level is not 0 m (altitude is measured relative to it).
+# (lon_min, lon_max, lat_min, lat_max, level_m, name)
+_WATER_LEVELS = [
+    (46.0, 55.5, 36.0, 47.5, -28.0, "Caspian Sea"),   # about -28 m; change here if you need another value
+]
+
 
 def load_coastline(shapefile_path):
-    """Load coastline shapefile."""
-    print(f"Loading coastline data from {shapefile_path}...")
-    coastline = gpd.read_file(shapefile_path)
-    return coastline
+    """Load the coastline shapefile."""
+    return gpd.read_file(shapefile_path)
 
-def get_utm_zone(lon, lat):
-    """Calculate UTM zone for a given longitude and latitude."""
-    return int((lon + 180) / 6) + 1
+
+def _aeqd(lon: float, lat: float) -> CRS:
+    """Azimuthal-equidistant projection centred on the station: distances from the centre are exact."""
+    return CRS.from_proj4(f"+proj=aeqd +lat_0={lat} +lon_0={lon} +datum=WGS84 +units=m +no_defs")
+
+
+def _water_level_for(lon: float, lat: float) -> Tuple[float, Optional[str]]:
+    for x0, x1, y0, y1, level, name in _WATER_LEVELS:
+        if x0 <= lon <= x1 and y0 <= lat <= y1:
+            return level, name
+    return 0.0, None
+
+
+def nearest_coast(station_lon: float, station_lat: float, coastline_gdf):
+    """(distance_km, (lon, lat) of the nearest coastline point). Searches growing windows around the
+    station (clipping first), so it stays fast with the global 10 m coastline."""
+    crs = _aeqd(station_lon, station_lat)
+    fwd = Transformer.from_crs("EPSG:4326", crs, always_xy=True)
+    inv = Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
+    geoms = coastline_gdf.geometry
+    cosl = max(math.cos(math.radians(station_lat)), 0.05)
+
+    for half_deg in (1.0, 3.0, 10.0, None):
+        if half_deg is None:
+            sub = geoms
+        else:
+            dlon = half_deg / cosl
+            if abs(station_lon) + dlon > 179.0:      # antimeridian: just use everything
+                continue
+            box = (station_lon - dlon, station_lat - half_deg, station_lon + dlon, station_lat + half_deg)
+            sub = geoms.clip_by_rect(*box)
+            sub = sub[~(sub.is_empty | sub.isna())]
+        if len(sub) == 0:
+            continue
+        sub = gpd.GeoSeries(sub, crs=coastline_gdf.crs or "EPSG:4326").to_crs(crs)
+        dists = sub.distance(Point(0, 0))
+        d_m = float(dists.min())
+        # Accept only if the nearest point is clearly inside the window (else a closer coast could lie outside).
+        if half_deg is None or d_m / 1000.0 <= half_deg * 100.0:
+            geom = sub.loc[dists.idxmin()]
+            p = nearest_points(Point(0, 0), geom)[1]
+            lon, lat = inv.transform(p.x, p.y)
+            return d_m / 1000.0, (lon, lat)
+    raise RuntimeError("coastline data is empty")
+
 
 def calculate_distance_to_coast(station_lon, station_lat, coastline_gdf):
-    """
-    Calculate distance from earth station to nearest coastline.
-    Returns distance in km.
-    """
-    # Create point for earth station
-    station_point = Point(station_lon, station_lat)
-    station_gdf = gpd.GeoDataFrame([1], geometry=[station_point], crs="EPSG:4326")
-    
-    # Determine UTM zone for accurate distance calculation
-    utm_zone = get_utm_zone(station_lon, station_lat)
-    utm_crs = f"EPSG:{32600 + utm_zone}" if station_lat >= 0 else f"EPSG:{32700 + utm_zone}"
-    
-    # Transform to UTM for accurate distance calculation
-    station_utm = station_gdf.to_crs(utm_crs)
-    coastline_utm = coastline_gdf.to_crs(utm_crs)
-    
-    # Calculate distance to nearest coastline
-    distance_m = coastline_utm.geometry.distance(station_utm.geometry.iloc[0]).min()
-    distance_km = distance_m / 1000.0
-    
-    return distance_km
+    """Distance (km) from the station to the nearest coastline."""
+    return nearest_coast(station_lon, station_lat, coastline_gdf)[0]
 
-def is_over_water(station_lon, station_lat, coastline_gdf):
-    """
-    Determine if station is over water or land.
-    Uses a simple point-in-polygon check with land polygons.
-    For more accuracy, use a land mask shapefile.
-    """
-    # For now, we'll use a simple heuristic:
-    # If distance to coast is 0, it's likely on coast
-    # For a proper check, you'd need a land polygon shapefile
-    distance = calculate_distance_to_coast(station_lon, station_lat, coastline_gdf)
-    
-    # If very close to coast (< 0.1 km), check DEM elevation
-    # Very low elevation near coast might indicate water
-    return distance < 0.1  # Simplified - ideally use land polygon
 
-def determine_radio_climatic_zone(station_lon, station_lat, station_alt, 
-                                   coastline_gdf, dem_path=None):
+def determine_radio_climatic_zone(station_lon, station_lat, station_alt, coastline_gdf,
+                                  dem_path=None, water_level_m: Optional[float] = None):
+    """Returns (zone_code 'A1'|'A2', zone_name, distance_to_coast_km).
+
+    station_alt   altitude of the station above mean sea level (m)
+    water_level_m surface level of the adjacent water (m a.m.s.l.); None = automatic
+                  (0 m, or the Caspian level near the Caspian Sea)
     """
-    Determine radio-climatic zone according to ITU Appendix 7.
-    
-    Zones:
-    - A1: Coastal land (altitude < 100m AND distance to coast < 100km)
-    - A2: Inland land (altitude >= 100m OR distance to coast >= 100km)
-    - B: Cold sea
-    - C: Warm sea (Mediterranean, Black Sea, Red Sea, etc.)
-    
-    Returns: zone_code (string), distance_to_coast (km)
-    """
-    # Calculate distance to coast
-    dist_to_coast_km = calculate_distance_to_coast(station_lon, station_lat, coastline_gdf)
-    
-    # Check if over water (simplified - ideally use land/water mask)
-    over_water = is_over_water(station_lon, station_lat, coastline_gdf)
-    
-    if over_water:
-        # Check if warm sea (Zone C)
-        # Warm seas: Mediterranean, Black Sea, Red Sea, Persian Gulf, Arabian Sea
-        # You'd need a sea name shapefile for this
-        # For now, assume cold sea (Zone B)
-        zone = "B"
-        zone_name = "Cold Sea"
+    dist_km, (clon, clat) = nearest_coast(station_lon, station_lat, coastline_gdf)
+
+    if water_level_m is None:
+        # the water that matters is the nearest one, so look at the nearest coast point
+        level, water = _water_level_for(clon, clat)
     else:
-        # Land station
-        if station_alt < 100 and dist_to_coast_km < 100:
-            zone = "A1"
-            zone_name = "Coastal Land"
-        else:
-            zone = "A2"
-            zone_name = "Inland Land"
-    
-    return zone, zone_name, dist_to_coast_km
+        level, water = float(water_level_m), None
+    alt = float(station_alt or 0.0)
+    rel_alt = alt - level                                   # altitude relative to the water level
 
-def process_earth_stations(stations, coastline_path, dem_path=None):
-    """
-    Process multiple earth stations and extract radio-climatic info.
-    
-    stations: list of dicts with keys:
-        - 'name': station name
-        - 'lon': longitude (degrees)
-        - 'lat': latitude (degrees)
-        - 'alt': altitude (meters)
-    """
-    print("Loading coastline data...")
-    coastline = load_coastline(coastline_path)
-    
-    results = []
-    
-    for station in stations:
-        print(f"\nProcessing {station['name']}...")
-        
-        zone, zone_name, dist_to_coast = determine_radio_climatic_zone(
-            station['lon'], station['lat'], station['alt'],
-            coastline, dem_path
-        )
-        
-        result = {
-            'name': station['name'],
-            'latitude': station['lat'],
-            'longitude': station['lon'],
-            'altitude_m': station['alt'],
-            'zone_code': zone,
-            'zone_name': zone_name,
-            'distance_to_coast_km': dist_to_coast
-        }
-        
-        results.append(result)
-        
-        print(f"  Zone: {zone} ({zone_name})")
-        print(f"  Distance to coast: {dist_to_coast:.2f} km")
-    
-    return results
+    coastal = (rel_alt <= ALT_LIMIT_M) and (dist_km <= COASTAL_LIMIT_KM)
+    zone = "A1" if coastal else "A2"
+    why = (f"alt {alt:.0f} m" + (f" = {rel_alt:.0f} m above the {water} level" if level else "")
+           + f", {dist_km:.1f} km from the sea")
+    name = ("Coastal land" if coastal else "Inland land") + f" ({why}; A1 needs <= {ALT_LIMIT_M:.0f} m and <= {COASTAL_LIMIT_KM:.0f} km)"
+    return zone, name, dist_km
 
-def main():
-    # Example earth stations (replace with your actual data)
-    earth_stations = [
-        {
-            'name': 'BAKU',
-            'lon': 49.4797,
-            'lat': 40.4678,
-            'alt': 210
-        },
-        {
-            'name': 'Test_Coastal',
-            'lon': 49.5,
-            'lat': 40.4,
-            'alt': 50
-        }
-    ]
-    
-    # Path to Natural Earth coastline shapefile
-    coastline_path = "ne_10m_coastline/ne_10m_coastline.shp"
-    
-    # Optional: path to DEM (for more accurate land/water detection)
-    dem_path = "your_dem_file.tif"
-    
-    # Process stations
-    results = process_earth_stations(earth_stations, coastline_path, dem_path)
-    
-    # Print summary table
-    print("\n" + "="*80)
-    print("RADIO-CLIMATIC ZONE SUMMARY")
-    print("="*80)
-    print(f"{'Station':<20} {'Zone':<10} {'Distance to Coast':<20}")
-    print("-"*80)
-    for r in results:
-        print(f"{r['name']:<20} {r['zone_code']:<10} {r['distance_to_coast_km']:<20.2f} km")
-    print("="*80)
 
 if __name__ == "__main__":
-    main()
+    import sys
+    shp = sys.argv[1] if len(sys.argv) > 1 else "ne_10m_coastline/ne_10m_coastline.shp"
+    lon, lat, alt = (float(v) for v in (sys.argv[2:5] if len(sys.argv) >= 5 else (49.4797, 40.4678, 0)))
+    print(determine_radio_climatic_zone(lon, lat, alt, load_coastline(shp)))
