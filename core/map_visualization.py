@@ -1397,12 +1397,20 @@ def interference_half_width(analysis_results: List[Dict[str, Any]]) -> float:
         if math.isfinite(az):
             azimuths.append(az % 360)
     azimuths.sort()
+    # if len(azimuths) > 1:
+    #     diffs = [
+    #         (azimuths[(i + 1) % len(azimuths)] - azimuths[i]) % 360
+    #         for i in range(len(azimuths))
+    #     ]
+    #     return (sum(diffs) / len(diffs)) / 2.0
+
+
     if len(azimuths) > 1:
-        diffs = [
-            (azimuths[(i + 1) % len(azimuths)] - azimuths[i]) % 360
-            for i in range(len(azimuths))
-        ]
-        return (sum(diffs) / len(diffs)) / 2.0
+        gaps = [(azimuths[(i + 1) % len(azimuths)] - azimuths[i]) % 360
+                for i in range(len(azimuths))]
+        gaps = [g for g in gaps if g > 1e-6]
+        if gaps:
+            return min(gaps) / 2.0
     return 15.0  # default: a 30-degree-wide sector
 
 
