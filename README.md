@@ -10,7 +10,7 @@ There are two ways to use it:
 ## A. Using the ready-made .exe
 
 Access this link: 
-<br>https://adauniversity-my.sharepoint.com/:f:/g/personal/falakbarli20508_ada_edu_az/IgDqEzm_156UTpXL2f5wGuEOAbdObSq-qvW2-cJ8Jk8UD8k?e=cSxzEg
+<br>https://adauniversity-my.sharepoint.com/:f:/g/personal/falakbarli20508_ada_edu_az/IgDqEzm_156UTpXL2f5wGuEOAbdObSq-qvW2-cJ8Jk8UD8k?e=VtXUqM
 
 1. Unzip the **whole** folder, then double-click `LinkBudgetCalculator.exe` inside it.
 2. Windows may show "Windows protected your PC" (the exe is not code-signed): click
