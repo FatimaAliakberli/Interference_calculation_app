@@ -8,9 +8,9 @@ A desktop application (Python + NiceGUI; the window is titled *Interference Calc
 2. a **border check**: does the contour reach a foreign country, and if so, is the interference at that border above the tolerable limit (I/N)?
 3. an optional **terrain-diffraction recheck** (ITU-R P.526) of every azimuth that fails, and a **mitigation** panel that shows what would fix it.
 
-![Contour of the example station BAKU at 6.2875 GHz](docs/images/map_contour_baku.png)
+![Contour of the example station BAKU at 6.2875 GHz](images/map_contour_baku.png)
 
-> A worked example with real numbers for the station BAKU is in **[EXAMPLE_USAGE.md](EXAMPLE_USAGE.md)**. A technical report for ITU readers (method, comparison with the BR GIBC calculation, formulas in calculation order) is in **[docs/](docs/)**.
+> A worked example with real numbers for the station BAKU is in **[EXAMPLE_USAGE.md](EXAMPLE_USAGE.md)**. 
 
 ---
 
@@ -65,9 +65,9 @@ flowchart TD
     S9["Step 9 · Mitigation<br/>Pt · satellite longitude · diameter"]
 ```
 
-Steps 1–5 are the tracker on the left of the window; contour, border analysis, diffraction recheck and mitigation are in the right pane; the map is in the middle. The full list of formulas in calculation order is in the technical report (`docs/`).
+Steps 1–5 are the tracker on the left of the window; contour, border analysis, diffraction recheck and mitigation are in the right pane; the map is in the middle. 
 
-![Workflow: reference procedure and this application](docs/images/fig_workflow_comparison.png)
+![Workflow: reference procedure and this application](images/fig_workflow_comparison.png)
 
 ---
 
@@ -172,7 +172,7 @@ Where results are saved: autosave and logs are in `%LOCALAPPDATA%\InterferenceCa
 | `coordination_contour_<f>GHz.png` | Polar plot: mode 1, offset mode 2 circle, final contour, operating sector. |
 | Map (in the window) | Contour, foreign borders, relief, PASS / FAIL / PASS-by-diffraction colouring. |
 
-Real examples of the first two files and the plot are in [`docs/results/`](docs/results/) and [`docs/images/`](docs/images/).
+
 
 ---
 
@@ -236,7 +236,6 @@ core/                     calculations, no UI
 ui/                       left / middle / right panes, Step 3 and Step 5 forms, state
 tools/                    fetch_web_assets.py, prepare_dem_overlay.py
 tests/                    regression tests
-docs/                     technical report, figures, example result files
 data_sources/             (not in the repository) DEM, borders, coastline, R001, tables
 ```
 
@@ -266,4 +265,3 @@ data_sources/             (not in the repository) DEM, borders, coastline, R001,
 * Geostationary satellites only. Stations at sea (radio-climatic zones B and C) are not handled.
 * Border geometry is *Natural Earth*, a cartographic data set, not a legal definition of boundaries.
 * Mode 1 is implemented for 100 MHz – 105 GHz in three bands (100–790 MHz, 790 MHz – 60 GHz, 60–105 GHz); mode 2 uses the rain-scatter tables for 1 – 40.5 GHz (outside that range *k* and *α* are clamped, not extrapolated).
-* The calculation steps and every formula are listed in the technical report in `docs/`.
