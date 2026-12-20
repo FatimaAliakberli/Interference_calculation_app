@@ -10,9 +10,12 @@ Put this file in the project root (the folder that contains core/ and ui/) and r
 
   python run_step5_headless.py --lat 40.4093 --lon 49.8671 --freq 6.2875 --p 0.01 ^
       --zone B --pt -30 --gr 33 --pr-p -148 --diameter 3.7 --sat-lon 49.9 ^
-      --db data_sources\\horizon_grid.db --use-gis --rain-zone K --gx 33 --csv step5_diag.csv
+      --use-gis --rain-zone K --gx 33 --csv step5_diag.csv
 
 Add  --borders Azerbaijan --te 75 --b 1e6  to also print the FAIL/PASS border table.
+The horizon profile is computed at the exact station from the DEM (default: the bundled DEM, or
+--dem FILE). Add --no-horizon to use the manual --eps-h / --dh at every azimuth instead, and
+--antenna-height M / --k-factor K (4/3 = standard) for the optional corrections.
 Add  --lb-override 150  to force Lb(p) at every azimuth (the same thing as inspect_horizon_db --lb).
 """
 from __future__ import annotations
@@ -27,6 +30,7 @@ sys.path.insert(0, ROOT)
 
 from core import calculations, propagation_calculator as pc          # noqa: E402
 from ui import step5_pane as s5                                       # noqa: E402
+from ui.state import resolve_dem_path                                 # noqa: E402
 
 
 def _fmt(v, nd=2, w=8):
@@ -50,7 +54,16 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--rx", action="store_true", help="interferer is a RECEIVING station (default: transmitting)")
     ap.add_argument("--step", type=float, default=1.0, help="iteration step km")
     # horizon
-    ap.add_argument("--db", default=None, help="horizon_grid.db (omit = manual eps_h / dh at every azimuth)")
+    ap.add_argument("--dem", default=None,
+                    help="DEM GeoTIFF (EPSG:4326) the horizon profile is computed from "
+                         "(default: the bundled DEM / $LBC_DEM_PATH)")
+    ap.add_argument("--no-horizon", action="store_true",
+                    help="do not compute a horizon profile: use --eps-h / --dh at every azimuth")
+    ap.add_argument("--antenna-height", type=float, default=0.0,
+                    help="antenna height above ground (m), added to the station altitude (default 0)")
+    ap.add_argument("--k-factor", type=float, default=0.0,
+                    help="Earth-curvature factor k for the horizon angle (4/3 = standard; default 0 = off)")
+    ap.add_argument("--db", default=None, help=argparse.SUPPRESS)   # obsolete: kept so old command lines still parse
     ap.add_argument("--eps-h", type=float, default=0.0)
     ap.add_argument("--dh", type=float, default=0.5)
     # path composition
@@ -72,6 +85,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--diameter", type=float, default=None, help="dish diameter m (gives D/lambda and Gmax if not set)")
     ap.add_argument("--gt", type=float, default=None, help="MANUAL Gt: one value for all azimuths (circular contour)")
     ap.add_argument("--K", type=float, default=calculations.K_DEFAULT)
+    ap.add_argument("--pattern", default=calculations.PATTERN_DEFAULT, choices=sorted(calculations.PATTERN_LABELS),
+                    help="far-side-lobe envelope of Gt: ap7 = RR App.7 Annex 3 Eq. 97 (default); "
+                         "s580 = APEREC015V01 / S.580-6 (32-25log phi up to 48 deg, as GIBC does for that pattern)")
     # mode 2
     ap.add_argument("--rain-zone", default=None, help="rain zone letter A-Q (omit = skip mode 2)")
     ap.add_argument("--elev", type=float, default=None, help="satellite elevation for mode 2 (default: computed)")
@@ -100,25 +116,34 @@ def run_step5(args, ap) -> dict:
     f = args.freq
     gx = args.gx if args.gx is not None else args.gr
 
-    # ---- horizon profile (same call the app's "Fetch horizon profile" button makes) ----
+    # ---- horizon profile (same call the app's "Compute horizon profile" button makes) ----
     horizon = None
     altitude = 0.0
     if args.db:
-        db = os.path.abspath(args.db)
-        if not os.path.isfile(db):
-            alt = os.path.join(ROOT, "data_sources", "horizon_grid.db")
-            print(f"[horizon] ERROR: database not found: {db}\n"
-                  f"          (relative paths are resolved from the folder you run the command in, "
-                  f"not from the script)\n"
-                  f"          try: --db {alt}" + ("" if os.path.isfile(alt) else "   (that file does not exist either)"))
-            return 2
-        args.db = db
-        horizon = s5._query_horizon(args.db, args.lat, args.lon)
-        altitude = float(horizon.get("station_alt") or 0.0)
-        print(f"[horizon] grid point id={horizon['grid_id']} {horizon['offset_km']:.2f} km away, "
-              f"alt={altitude:.1f} m, {len(horizon['profile'])} azimuths")
+        print("[horizon] note: --db is obsolete and ignored - the horizon is now computed from the DEM "
+              "at the exact station")
+    if args.no_horizon:
+        print("[horizon] --no-horizon: manual eps_h=%.3f dh=%.2f at azimuths 0..355 step 5" % (args.eps_h, args.dh))
     else:
-        print("[horizon] no --db: manual eps_h=%.3f dh=%.2f at azimuths 0..355 step 5" % (args.eps_h, args.dh))
+        dem = os.path.abspath(args.dem) if args.dem else resolve_dem_path(None)
+        if not os.path.isfile(dem):
+            print(f"[horizon] ERROR: DEM not found: {dem}\n"
+                  f"          (relative paths are resolved from the folder you run the command in, "
+                  f"not from the script; use --dem FILE, or --no-horizon for manual eps_h / dh)")
+            return 2
+        try:
+            horizon = s5._query_horizon(args.lat, args.lon, dem, antenna_height_m=args.antenna_height,
+                                        k_factor=args.k_factor or None)
+        except (ValueError, FileNotFoundError) as ex:
+            print(f"[horizon] ERROR: {ex}")
+            return 2
+        altitude = float(horizon.get("station_alt") or 0.0)
+        miss = horizon.get("no_data_azimuths") or []
+        print(f"[horizon] computed at the station from {dem}: alt={altitude:.1f} m, "
+              f"{len(horizon['profile'])} azimuths"
+              + (f", antenna {args.antenna_height:g} m" if args.antenna_height else "")
+              + (f", k={args.k_factor:g}" if args.k_factor else "")
+              + (f", NO DATA on {len(miss)} azimuth(s): manual eps_h/dh used there" if miss else ""))
 
     # ---- radio-climatic zone ----
     zone, dc = args.zone, args.dc
@@ -148,7 +173,8 @@ def run_step5(args, ap) -> dict:
             ap.error("need --diameter, or --gmax / --d-over-lambda")
         delta0 = (args.sat_lon if args.sat_lon is not None else args.lon) - args.lon
         geometry = {"mode": s5.MODE_CASE1, "zeta": args.lat, "delta0": delta0, "i": 0.0,
-                    "K": args.K, "gmax": gmax, "d_over_lambda": dl, "is_max": 0.0, "step": 1.0}
+                    "K": args.K, "gmax": gmax, "d_over_lambda": dl, "is_max": 0.0, "step": 1.0,
+                    "pattern": args.pattern}
         if args.sector:
             if len(args.sector) not in (2, 4):
                 ap.error("--sector needs FR TO or FR TO EL_MIN EL_MAX")

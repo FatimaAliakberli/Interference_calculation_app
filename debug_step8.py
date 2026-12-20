@@ -10,10 +10,10 @@ Put it in the project root next to run_step5_headless.py and run, e.g.:
 
   python debug_step8.py --lat 40.4093 --lon 49.8671 --freq 6.2875 --p 0.01 ^
       --pt <Pt> --gr <Gr> --pr-p <Pr(p)> --gx <Gx> --diameter 3.7 --sat-lon 52 ^
-      --db data_sources\\horizon_grid.db --use-gis --rain-zone <zone> ^
+      --use-gis --rain-zone <zone> ^
       --home-country Azerbaijan --te <Te K> --b <B Hz> --csv-borders step8_rows.csv
 
-Extra options (all optional): --dem, --es-height, --target-height, --no-diffraction, --num-points,
+Extra options (all optional): --dem (also the DEM the horizon profile is computed from), --es-height, --target-height, --no-diffraction, --num-points,
 --borders-file (e.g. the 10 m .shp), --compare-borders, --limit (manual I/N limit instead of Pr(p)-N).
 
 What it prints
@@ -40,6 +40,7 @@ sys.path.insert(0, ROOT)
 import run_step5_headless as h                                       # noqa: E402
 from core import propagation_calculator as pc                        # noqa: E402
 from core import country_borders as cb                               # noqa: E402
+from ui.state import resolve_dem_path                                # noqa: E402
 
 warnings.filterwarnings("ignore", message=".*geographic CRS.*")
 
@@ -168,7 +169,6 @@ def main() -> int:
     ap = h.build_parser()
     ap.add_argument("--home-country", default="Azerbaijan")
     ap.add_argument("--limit", type=float, default=None, help="manual I/N limit (dB) instead of Pr(p) - N")
-    ap.add_argument("--dem", default=os.path.join(ROOT, "data_sources", "azerbaijan_dem_16bit.tif"))
     ap.add_argument("--es-height", type=float, default=10.0, help="Step 8 default 10 m")
     ap.add_argument("--target-height", type=float, default=0.0, help="Step 8 default 0 m")
     ap.add_argument("--num-points", type=int, default=100, help="DEM samples per path (app: 100)")
@@ -183,7 +183,7 @@ def main() -> int:
     args = ap.parse_args()
     if args.te is None or args.b is None:
         ap.error("--te and --b (victim Te in K and reference bandwidth in Hz) are required")
-    args.dem = os.path.abspath(args.dem)
+    args.dem = os.path.abspath(args.dem or resolve_dem_path(None))
 
     # ---- Step 5 ----
     print("=" * 78)

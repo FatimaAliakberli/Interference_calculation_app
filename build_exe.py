@@ -1,10 +1,10 @@
 #!/usr/bin/env python
 """
-build_exe.py - build LinkBudgetCalculator.exe (PyInstaller) from this project.
+build_exe.py - build InterferenceCalculator.exe (PyInstaller) from this project.
 
 Put this file in the project root (next to desktop_app.py), activate your venv, then:
 
-    python build_exe.py                # normal build  -> dist/LinkBudgetCalculator/  (+ .zip to share)
+    python build_exe.py                # normal build  -> dist/InterferenceCalculator/  (+ .zip to share)
     python build_exe.py --console      # same, but with a console window (for debugging)
     python build_exe.py --onefile      # ONE exe file (slower start-up, see notes)
     python build_exe.py --dry-run      # only run the checks and print the PyInstaller command
@@ -30,7 +30,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_NAME = "LinkBudgetCalculator"
+APP_NAME = "InterferenceCalculator"
 ENTRY = "desktop_app.py"
 ROOT = Path(__file__).resolve().parent
 SEP = os.pathsep  # ';' on Windows (the separator PyInstaller expects in --add-data)
@@ -38,8 +38,7 @@ SEP = os.pathsep  # ';' on Windows (the separator PyInstaller expects in --add-d
 # --- data the app reads at run time (see get_resource_path(...) calls in the code) ---------------
 DATA_DIR = ROOT / "data_sources"
 REQUIRED_DATA = [
-    "azerbaijan_dem_16bit.tif",                    # core/map_visualization.py, ui/state.py
-    "horizon_grid.db",                       # ui/left_pane.py, ui/step5_pane.py
+    "azerbaijan_dem_16bit.tif",                    # core/map_visualization.py, core/horizon_core.py, ui/state.py
 ]
 # Countries layer: path_composition accepts .shp OR .geojson; country_borders only uses the
 # .geojson and otherwise downloads a 110m copy at run time (needs internet) -> warning only.
@@ -63,7 +62,7 @@ COLLECT_SUBMODULES = ["uvicorn", "engineio", "socketio", "websockets", "matplotl
 HIDDEN = [
     "core.app_paths", "core.calculations", "core.country_borders", "core.horizon_core",
     "core.itu_import", "core.map_visualization", "core.path_composition",
-    "core.Pr_calculations", "core.propagation_calculator", "core.query_horizon",
+    "core.Pr_calculations", "core.propagation_calculator",
     "core.radio_climatic_zone", "core.rain_zone", "core.tables_data", "core.terrain_diffraction",
     "ui.left_pane", "ui.middle_pane", "ui.right_pane", "ui.state", "ui.navigation",
     "ui.step3_pane", "ui.step5_pane",
@@ -193,7 +192,7 @@ def build_command(args) -> list[str]:
 
 
 README = """\
-Link Budget Calculator - how to run
+Interference Calculator - how to run
 ===================================
 1. Unzip the WHOLE folder (do not move the .exe out of it).
 2. Double-click  {name}.exe

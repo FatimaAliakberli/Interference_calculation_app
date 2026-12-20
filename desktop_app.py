@@ -1,5 +1,5 @@
 """
-Link Budget Calculator - NiceGUI desktop entry point.
+Interference Calculator - NiceGUI desktop entry point.
 
 Run with:  python desktop_app.py
 
@@ -9,10 +9,11 @@ Phase 3: the Left Pane now holds the ITU import section and the Step 1 / Step 2 
 (ui/left_pane.py).
 Phase 5: the Middle Pane renders the interactive Folium coordination map
 (ui/middle_pane.py).
-Phase 6: the Right Pane shows the results - polar contour plot, border I/N table and
-the mitigation sliders (ui/right_pane.py).
+Phase 6: the Right Pane shows the results - border I/N table, affected administrations and
+the mitigation sliders (ui/right_pane.py). The polar contour plot (with a PNG download) and
+the Mode 1 / Mode 2 distances are in Step 5 (ui/step5_pane.py).
 Part 3/4: a frequency selector in the top bar; the Middle (map) and Right (results) panes
-show one map / one plot + I/N table per selected frequency, laid out by
+show one map / one I/N table per selected frequency, laid out by
 ui.middle_pane.build_split_layout (1 frequency: single column, 2: two columns, 3+: grid).
 Phase 7: Save / Open Project (top bar), session auto-load on startup and a 60 s
 background autosave (autosave.json in the user data dir).
@@ -125,6 +126,11 @@ if _HILLSHADE_PNG.is_file():
     _HILLSHADE_URL = "/dem_overlay/dem_hillshade.png"
     app.add_static_file(local_file=str(_HILLSHADE_PNG), url_path=_HILLSHADE_URL)
     mv.configure_static_hillshade_url(_HILLSHADE_URL)
+
+# pywebview disables text selection by default (text_select=False), which made every label and
+# table in the window impossible to select / copy. This must run at import time: the native
+# window is created in the child process that re-imports this module.
+app.native.window_args["text_select"] = True
 
 # One AppState for the whole process. Native mode is single-user, so a single
 # shared instance is enough. Because it lives in the process (not the page), a
@@ -340,7 +346,7 @@ async def _call_maybe_async(cb: Callable[[], Any]) -> None:
         await result
 
 
-# Pane widths as specified: 28% / 44% / 28%.
+# Pane widths: 28% / 44% / 28% by default; the two dividers can be dragged.
 # Below ~1000 px (a narrowed window) the panes stack vertically and the page scrolls,
 # instead of squeezing three columns into an unusable width.
 LAYOUT_CSS = """
@@ -362,12 +368,61 @@ LAYOUT_CSS = """
     align-items: stretch !important; gap: 0.5rem !important;
     height: 100%; min-width: 0; box-sizing: border-box; padding: 0.75rem;
 }
-.lbc-left   { flex: 0 0 28%; border-right: 1px solid rgba(128,128,128,0.35); }
-.lbc-middle { flex: 0 0 44%; }
-.lbc-right  { flex: 0 0 28%; border-left: 1px solid rgba(128,128,128,0.35); }
+/* Left / right panes have a width (28% by default, changed by dragging the dividers, see
+   PANES_JS); the middle pane takes whatever is left. */
+.lbc-left   { flex: 0 0 28%; }
+.lbc-middle { flex: 1 1 0; }
+.lbc-right  { flex: 0 0 28%; }
+/* Draggable dividers between the panes. */
+.lbc-gutter {
+    flex: 0 0 6px; width: 6px; cursor: col-resize; position: relative; touch-action: none;
+    background: rgba(128,128,128,0.30); transition: background 0.15s;
+}
+.lbc-gutter::before { content: ""; position: absolute; top: 0; bottom: 0; left: -4px; right: -4px; }
+.lbc-gutter:hover, .lbc-gutter.lbc-active { background: rgba(25,118,210,0.65); }
+body.lbc-dragging, body.lbc-dragging * { cursor: col-resize !important; user-select: none !important; }
+body.lbc-dragging iframe { pointer-events: none; }    /* the map frame must not swallow the drag */
+/* Text in the panes can be selected and copied (buttons, sliders and dividers stay unselectable). */
+.lbc-topbar, .lbc-topbar *, .lbc-root, .lbc-root * {
+    -webkit-user-select: text !important; user-select: text !important;
+}
+.lbc-root .q-btn, .lbc-root .q-btn *, .lbc-root .q-tab, .lbc-root .q-tab *,
+.lbc-root .q-slider, .lbc-root .q-slider *, .lbc-topbar .q-btn, .lbc-topbar .q-btn *,
+.lbc-root .lbc-gutter {
+    -webkit-user-select: none !important; user-select: none !important;
+}
 /* The scroll area takes whatever height is left in its pane. min-height:0 is what
    lets a flex child shrink below its content so it scrolls instead of overflowing. */
 .lbc-scroll { flex: 1 1 0; min-height: 0; width: 100%; }
+/* WRAP TO THE PANE WIDTH. Quasar's QScrollArea content box has min-width:100% but no maximum, so
+   it grows to the longest unwrapped line and the text never wraps at the pane edge. Pin the box
+   to the scroll area's width; every child is then laid out against the real pane width, so text
+   wraps downwards, and widening a pane (dragging a divider) reflows it so more fits on a line. */
+.lbc-scroll .q-scrollarea__content {
+    width: 100% !important; min-width: 0 !important; max-width: 100% !important;
+    box-sizing: border-box;
+}
+.lbc-scroll .q-scrollarea__content > * { max-width: 100%; min-width: 0; }
+/* Flex children default to min-width:auto (= longest word) and refuse to shrink; allow it, also
+   inside "no-wrap" rows (several inputs / a label next to a button). */
+.lbc-pane .nicegui-row > *, .lbc-pane .nicegui-column > *,
+.lbc-pane .q-expansion-item, .lbc-pane .q-expansion-item__container,
+.lbc-pane .q-expansion-item__content { min-width: 0; max-width: 100%; }
+/* Plain text wraps at spaces and, as a last resort, inside very long tokens (paths, numbers,
+   unit strings) instead of overflowing the pane. */
+.lbc-pane .nicegui-label, .lbc-pane .nicegui-markdown, .lbc-pane .q-item__label,
+.lbc-pane .q-field__messages, .lbc-pane .q-field__hint, .lbc-pane .q-expansion-item__container .q-item__section--main,
+.lbc-pane .q-banner, .lbc-pane .q-checkbox__label, .lbc-pane .q-radio__label,
+.lbc-pane .q-toggle__label {
+    white-space: normal; overflow-wrap: anywhere; word-break: normal;
+}
+.lbc-pane .nicegui-label[style*="pre-wrap"] { white-space: pre-wrap; }
+.lbc-pane .nicegui-markdown pre, .lbc-pane .nicegui-markdown code {
+    white-space: pre-wrap; overflow-wrap: anywhere;
+}
+/* Wide tables keep their own horizontal scrollbar instead of widening the whole pane. */
+.lbc-pane .q-table__container { max-width: 100%; }
+.lbc-pane .q-table__middle { overflow-x: auto; }
 /* ---- Split view (ui.middle_pane.build_split_layout) ------------------------------------
    1 frequency: .lbc-split > cell.  2: .lbc-split > row > 2 cells.  3+: .lbc-split >
    .lbc-split-grid > rows of 2 cells.  Cells are equal width (flex 1 1 0) and may shrink. */
@@ -399,16 +454,235 @@ LAYOUT_CSS = """
     border: 1px solid rgba(128,128,128,0.35); border-radius: 8px; overflow: hidden;
 }
 .lbc-map-frame { position: absolute; inset: 0; width: 100%; height: 100%; border: none; }
+/* Expanded map (button inside the map, added by PANES_JS): fills the whole window. */
+.lbc-map-host.lbc-map-expanded {
+    position: fixed !important; inset: 0; width: 100vw !important; height: 100vh !important;
+    z-index: 6000; border: none; border-radius: 0; background: #fff;
+}
 @media (max-width: 1000px) {
+    .lbc-gutter { display: none; }
     .lbc-root { flex-direction: column !important; height: auto; }
     .lbc-pane { flex: none !important; width: 100%; height: 85vh; border: none; }
 }
 """
 
 
+# Client-side script (runs in the page, no server round trip):
+#  * dragging the two dividers resizes the panes (double-click a divider to reset); the widths
+#    are remembered in localStorage;
+#  * every map (an iframe) gets an "enlarge" button that makes its host fill the window (class
+#    lbc-map-expanded; Esc shrinks it again) and its legend gets a minimize button.
+PANES_JS = """
+<script>
+(function () {
+  var KEY = "lbc-pane-widths-v1", DEFAULT = { l: 28, r: 28 };
+  var MIN_SIDE = 200, MIN_MID = 260;
+
+  function parts() {
+    var root = document.querySelector(".lbc-root");
+    if (!root) { return null; }
+    return { root: root, l: root.querySelector(".lbc-left"), m: root.querySelector(".lbc-middle"),
+             r: root.querySelector(".lbc-right"), gutters: root.querySelectorAll(".lbc-gutter") };
+  }
+  function setWidths(p, lPct, rPct) {
+    p.l.style.flex = "0 0 " + lPct + "%";
+    p.r.style.flex = "0 0 " + rPct + "%";
+  }
+  function save(lPct, rPct) {
+    try { localStorage.setItem(KEY, JSON.stringify({ l: lPct, r: rPct })); } catch (e) {}
+  }
+  function restore() {                       // wait until NiceGUI has built the layout
+    var tries = 0, timer = setInterval(function () {
+      var p = parts(); tries += 1;
+      if (p && p.l && p.r) {
+        clearInterval(timer);
+        try {
+          var s = JSON.parse(localStorage.getItem(KEY) || "null");
+          if (s && s.l > 5 && s.r > 5 && s.l + s.r < 90) { setWidths(p, s.l, s.r); }
+        } catch (e) {}
+      } else if (tries > 100) { clearInterval(timer); }
+    }, 50);
+  }
+  restore();
+
+  var drag = null;
+  document.addEventListener("pointerdown", function (e) {
+    var g = e.target.closest ? e.target.closest(".lbc-gutter") : null;
+    var p = parts();
+    if (!g || !p) { return; }
+    e.preventDefault();
+    var gw = 0;
+    p.gutters.forEach(function (x) { gw += x.getBoundingClientRect().width; });
+    drag = { side: g.getAttribute("data-side"), x: e.clientX, g: g, gw: gw,
+             total: p.root.getBoundingClientRect().width,
+             l: p.l.getBoundingClientRect().width, r: p.r.getBoundingClientRect().width };
+    try { g.setPointerCapture(e.pointerId); } catch (err) {}
+    g.classList.add("lbc-active");
+    document.body.classList.add("lbc-dragging");
+  });
+  document.addEventListener("pointermove", function (e) {
+    if (!drag) { return; }
+    var p = parts(); if (!p) { return; }
+    var dx = e.clientX - drag.x, l = drag.l, r = drag.r;
+    var room = drag.total - drag.gw - MIN_MID;           // what the two side panes may use together
+    if (drag.side === "left") {
+      l = Math.min(Math.max(drag.l + dx, MIN_SIDE), Math.max(MIN_SIDE, room - drag.r));
+    } else {
+      r = Math.min(Math.max(drag.r - dx, MIN_SIDE), Math.max(MIN_SIDE, room - drag.l));
+    }
+    setWidths(p, l / drag.total * 100, r / drag.total * 100);
+  });
+  function endDrag() {
+    if (!drag) { return; }
+    var p = parts();
+    drag.g.classList.remove("lbc-active");
+    document.body.classList.remove("lbc-dragging");
+    if (p) {
+      var t = p.root.getBoundingClientRect().width;
+      save(p.l.getBoundingClientRect().width / t * 100, p.r.getBoundingClientRect().width / t * 100);
+    }
+    drag = null;
+  }
+  document.addEventListener("pointerup", endDrag);
+  document.addEventListener("pointercancel", endDrag);
+  document.addEventListener("dblclick", function (e) {
+    var g = e.target.closest ? e.target.closest(".lbc-gutter") : null, p = parts();
+    if (g && p) { setWidths(p, DEFAULT.l, DEFAULT.r); save(DEFAULT.l, DEFAULT.r); }
+  });
+
+  // ---- map extras: "enlarge" button + minimizable legend ---------------------------------
+  // The maps are Folium pages in same-origin iframes. Every frame that has finished loading a
+  // map gets an enlarge button (under the zoom +/- buttons) and a minimize button on its legend.
+  // Done from here, so it does not depend on how the map file was written.
+  function svgIcon(d) {
+    return '<svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="' + d +
+           '" fill="none" stroke="#333" stroke-width="1.8" stroke-linecap="round"/></svg>';
+  }
+  var ICON_EXPAND = svgIcon("M1 5V1h4M9 1h4v4M13 9v4H9M5 13H1V9");
+  var ICON_COLLAPSE = svgIcon("M5 1v4H1M13 5H9V1M9 13V9h4M1 9h4v4");
+
+  function hostOf(fr) { return fr.closest(".lbc-map-host"); }
+
+  function syncFrame(fr) {                 // push the host's expanded state into the map page
+    var host = hostOf(fr), on = !!host && host.classList.contains("lbc-map-expanded");
+    try {
+      var doc = fr.contentDocument;
+      doc.documentElement.classList.toggle("lbc-expanded", on);
+      var b = doc.querySelector(".lbc-expand-btn");
+      if (b) { b.innerHTML = on ? ICON_COLLAPSE : ICON_EXPAND; b.title = on ? "Shrink map (Esc)" : "Enlarge map"; }
+      setTimeout(function () { try { fr.contentWindow.dispatchEvent(new Event("resize")); } catch (e) {} }, 80);
+    } catch (e) {}
+  }
+  function toggleExpanded(fr) {
+    var host = hostOf(fr);
+    if (!host) { return; }
+    host.classList.toggle("lbc-map-expanded");
+    syncFrame(fr);
+  }
+
+  function addExpandButton(doc, fr) {
+    var corner = doc.querySelector(".leaflet-top.leaflet-left");
+    if (!corner || doc.querySelector(".lbc-expand-btn")) { return; }
+    var bar = doc.createElement("div");
+    bar.className = "leaflet-bar leaflet-control";
+    var btn = doc.createElement("a");
+    btn.className = "lbc-expand-btn";
+    btn.href = "#";
+    btn.setAttribute("role", "button");
+    btn.innerHTML = ICON_EXPAND;
+    btn.title = "Enlarge map";
+    ["mousedown", "dblclick", "touchstart", "pointerdown"].forEach(function (t) {
+      bar.addEventListener(t, function (ev) { ev.stopPropagation(); });
+    });
+    btn.addEventListener("click", function (ev) {
+      ev.preventDefault(); ev.stopPropagation(); toggleExpanded(fr);
+    });
+    bar.appendChild(btn);
+    corner.appendChild(bar);
+    doc.addEventListener("keydown", function (ev) {
+      var host = hostOf(fr);
+      if (ev.key === "Escape" && host && host.classList.contains("lbc-map-expanded")) { toggleExpanded(fr); }
+    });
+  }
+
+  function makeMinimizable(doc, box) {
+    box.style.paddingRight = "32px";
+    var min = doc.createElement("button");
+    min.type = "button"; min.title = "Minimize"; min.textContent = "\u2212";
+    min.style.cssText = "position:absolute; top:4px; right:6px; width:20px; height:20px; line-height:16px;" +
+      " padding:0; border:1px solid #999; border-radius:4px; background:#f4f4f4; color:#333;" +
+      " font-size:16px; font-weight:bold; cursor:pointer; text-align:center;";
+    var res = doc.createElement("button");
+    res.type = "button"; res.title = "Show legend"; res.textContent = "i";
+    res.style.cssText = "display:none; position:fixed; bottom:30px; left:30px; z-index:9999; width:32px;" +
+      " height:32px; padding:0; border:2px solid #666; border-radius:50%; background:white; color:#1565c0;" +
+      " font:italic bold 17px Georgia, serif; cursor:pointer; align-items:center; justify-content:center;" +
+      " box-shadow:2px 2px 6px rgba(0,0,0,0.3);";
+    min.addEventListener("click", function () { box.style.display = "none"; res.style.display = "flex"; });
+    res.addEventListener("click", function () { res.style.display = "none"; box.style.display = "block"; });
+    box.appendChild(min);
+    doc.body.appendChild(res);
+  }
+
+  function setupLegend(doc) {
+    var box = null, divs = doc.querySelectorAll("div");
+    for (var i = 0; i < divs.length; i++) {          // the legend is the fixed box with z-index 9999
+      var st = divs[i].style;
+      if (st && st.position === "fixed" && st.zIndex === "9999") { box = divs[i]; break; }
+    }
+    if (!box) {                                      // no PASS/FAIL sectors on this map: basic legend
+      box = doc.createElement("div");
+      box.setAttribute("style", "position: fixed; bottom: 30px; left: 30px; z-index: 9999;" +
+        " background-color: white; padding: 10px 14px; border: 2px solid #666; border-radius: 6px;" +
+        " font-size: 13px; font-family: Arial, sans-serif; box-shadow: 2px 2px 6px rgba(0,0,0,0.3);");
+      box.innerHTML = '<div style="font-weight:bold; margin-bottom:6px;">Interference Analysis</div>' +
+        '<div style="margin-bottom:4px;"><span style="display:inline-block; width:14px; height:0;' +
+        ' border-top:2px dashed black; margin-right:6px; vertical-align:middle;"></span>' +
+        'Required coordination distance</div>' +
+        '<div style="font-size:11px; color:#555; max-width:230px;">No PASS/FAIL sectors are drawn on this map.</div>';
+      doc.body.appendChild(box);
+    }
+    makeMinimizable(doc, box);
+  }
+
+  function enhanceFrame(fr) {
+    var doc;
+    try { doc = fr.contentDocument; } catch (e) { return; }
+    if (!doc || !doc.body || !doc.head || !doc.querySelector(".leaflet-container")) { return; }
+    if (doc.getElementById("lbc-enhanced")) { return; }                // this page is done
+    var mark = doc.createElement("meta");
+    mark.id = "lbc-enhanced";
+    doc.head.appendChild(mark);
+    var css = doc.createElement("style");
+    css.textContent =
+      ".lbc-expand-btn { display:flex !important; align-items:center; justify-content:center; }" +
+      "html.lbc-expanded .leaflet-control-attribution { display:none !important; }";
+    doc.head.appendChild(css);
+    addExpandButton(doc, fr);
+    setupLegend(doc);
+    syncFrame(fr);                                                      // e.g. map rebuilt while expanded
+  }
+  // A new map page replaces the old one on every rebuild, so look at the frames once a second.
+  setInterval(function () {
+    document.querySelectorAll("iframe.lbc-map-frame").forEach(enhanceFrame);
+  }, 700);
+
+  document.addEventListener("keydown", function (ev) {       // Esc while the page (not the map) has focus
+    if (ev.key !== "Escape") { return; }
+    document.querySelectorAll("iframe.lbc-map-frame").forEach(function (fr) {
+      var host = hostOf(fr);
+      if (host && host.classList.contains("lbc-map-expanded")) { toggleExpanded(fr); }
+    });
+  });
+})();
+</script>
+"""
+
+
 def build_layout(state: AppState) -> None:
     """Build the three panes. Called once per page load."""
     ui.add_css(LAYOUT_CSS)
+    ui.add_head_html(PANES_JS)
 
     # Everything in the Left Pane below the tracker depends on the current step,
     # so it is refreshable and re-rendered by the tracker's on_change callback.
@@ -509,7 +783,9 @@ def build_layout(state: AppState) -> None:
                 ui.separator().classes("q-my-sm")
                 step_inputs()
 
-        # ---- Middle Pane (44%): map ----------------------------------------
+        ui.element("div").classes("lbc-gutter").props('data-side="left" title="Drag to resize (double-click to reset)"')
+
+        # ---- Middle Pane (the rest of the width, 44% by default): map -------
         # No scroll area here: the map fills the pane and pans/zooms by itself.
         with ui.column().classes("lbc-pane lbc-middle"):
             ui.label("Map").classes("text-h6")
@@ -518,6 +794,8 @@ def build_layout(state: AppState) -> None:
             # analysis / mitigation so the maps follow the results.
             rebuild_map = build_middle_pane(state)
             panes["map"] = rebuild_map
+
+        ui.element("div").classes("lbc-gutter").props('data-side="right" title="Drag to resize (double-click to reset)"')
 
         # ---- Right Pane (28%): results -------------------------------------
         with ui.column().classes("lbc-pane lbc-right"):
@@ -553,7 +831,7 @@ if __name__ == "__main__":
 
 if __name__ in {"__main__", "__mp_main__"}:
     ui.run(
-        title="Link Budget Calculator",
+        title="Interference Calculator",
         native=True,
         window_size=(1600, 900),
         reload=False,  # auto-reload and native mode don't mix
