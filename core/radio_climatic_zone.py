@@ -28,11 +28,10 @@ COASTAL_LIMIT_KM = 50.0       # max distance from the nearest sea for A1
 ALT_LIMIT_M = 100.0           # max altitude above the water level for A1 (300 ft = 91.44 m is the
                               # ITU fallback when no precise 100 m data exist; not used by default)
 
-# Water surface of large inland seas whose level is not 0 m (altitude is measured relative to it).
-# (lon_min, lon_max, lat_min, lat_max, level_m, name)
-_WATER_LEVELS = [
-    (46.0, 55.5, 36.0, 47.5, -28.0, "Caspian Sea"),   # about -28 m; change here if you need another value
-]
+try:                                   # shared with core.path_composition
+    from core.water_levels import WATER_LEVELS as _WATER_LEVELS, water_level_for as _water_level_for
+except ImportError:                    # run as a stand-alone script from inside core/
+    from water_levels import WATER_LEVELS as _WATER_LEVELS, water_level_for as _water_level_for
 
 
 def load_coastline(shapefile_path):
@@ -43,13 +42,6 @@ def load_coastline(shapefile_path):
 def _aeqd(lon: float, lat: float) -> CRS:
     """Azimuthal-equidistant projection centred on the station: distances from the centre are exact."""
     return CRS.from_proj4(f"+proj=aeqd +lat_0={lat} +lon_0={lon} +datum=WGS84 +units=m +no_defs")
-
-
-def _water_level_for(lon: float, lat: float) -> Tuple[float, Optional[str]]:
-    for x0, x1, y0, y1, level, name in _WATER_LEVELS:
-        if x0 <= lon <= x1 and y0 <= lat <= y1:
-            return level, name
-    return 0.0, None
 
 
 def nearest_coast(station_lon: float, station_lat: float, coastline_gdf):

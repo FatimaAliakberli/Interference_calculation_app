@@ -1,6 +1,6 @@
 """
 core/country_borders.py — Natural Earth country-border lookup for the
-"Border Analysis & Mitigation" step (Step 8) of the Link Budget Calculator.
+"Border Analysis & Mitigation" step (Step 8) of the Interference Calculator.
 
 Loads the Natural Earth "Admin 0 - Countries" dataset from the copy bundled
 with the app (data_sources/ne_10m_admin_0_countries.shp - the SAME file that
@@ -14,8 +14,7 @@ This is a screening/planning aid only, not an authoritative border source.
 Natural Earth is a public-domain cartographic dataset intended for small/
 medium-scale mapping; it is NOT a legal definition of national boundaries
 and does not resolve disputed borders. Real coordination requires official
-ITU procedures and each administration's own recognized border geometry —
-see the TIER B / screening-only caveat surfaced in app.py's Step 8.
+ITU procedures and each administration's own recognized border geometry.
 
 Dependencies: geopandas, shapely, pyproj (plus requests, only needed for the
 last-resort download). All are optional at import time — if any are missing, load_country_borders() raises a plain
@@ -48,14 +47,9 @@ try:
 except ImportError:
     Geod = None
 
-try:
-    import streamlit as st
-    _cache_resource = st.cache_resource
-except ImportError:
-    # Fall back to a plain memoizing decorator so this module doesn't hard
-    # -require Streamlit (e.g. if ever unit-tested standalone).
-    def _cache_resource(func):
-        return functools.lru_cache(maxsize=None)(func)
+def _cache_resource(func):
+    """Plain memoizing decorator (session-long cache) for the borders loader."""
+    return functools.lru_cache(maxsize=None)(func)
 
 
 NATURAL_EARTH_URLS = {
@@ -274,8 +268,18 @@ def _extract_points(geom):
     return pts
 
 
+def _country_name(row, name_cols):
+    """Display name of one Natural Earth row: the first non-empty of the name columns."""
+    for c in name_cols:
+        v = str(row.get(c, "") or "").strip()
+        if v:
+            return v
+    return None
+
+
 def find_border_distances(lat, lon, azimuths_deg, home_country_name,
-                           max_distance_km: float = 2000.0, resolution: str = "110m"):
+                           max_distance_km: float = 2000.0, resolution: str = "110m",
+                           return_countries: bool = False):
     """
     For each azimuth (degrees, 0=North, clockwise — same convention used
     elsewhere in this app), find the geodesic distance (km) from
@@ -313,10 +317,16 @@ def find_border_distances(lat, lon, azimuths_deg, home_country_name,
     max_distance_km : float
         Ray length / search radius (km). Default 2000 km.
     resolution : "110m" or "50m", passed through to load_country_borders().
+    return_countries : bool
+        When True the value for each azimuth is ``(distance_km, country_name)`` instead of
+        just the distance: the name of the foreign country whose border is crossed first
+        (``None`` when no border was found). Used for the "affected administrations" result.
 
     Returns
     -------
     dict {azimuth_deg: border_distance_km_or_None}
+    (or {azimuth_deg: (border_distance_km_or_None, country_name_or_None)} with
+    ``return_countries=True``)
 
     Raises
     ------
@@ -361,6 +371,7 @@ def find_border_distances(lat, lon, azimuths_deg, home_country_name,
             candidate_idx = list(sindex.query(ray))
 
         best_km = None
+        best_name = None
         for idx in candidate_idx:
             poly = foreign.geometry.iloc[idx]
             try:
@@ -372,6 +383,7 @@ def find_border_distances(lat, lon, azimuths_deg, home_country_name,
                 dist_km = dist_m / 1000.0
                 if best_km is None or dist_km < best_km:
                     best_km = dist_km
-        results[az] = best_km
+                    best_name = _country_name(foreign.iloc[idx], name_cols)
+        results[az] = (best_km, best_name) if return_countries else best_km
 
     return results

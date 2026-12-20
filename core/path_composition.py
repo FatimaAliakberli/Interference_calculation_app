@@ -13,19 +13,31 @@ the great-circle path from the earth station, using the Natural Earth data bundl
 Public API
 ----------
 ``calculate_path_params(lat_start, lon_start, lat_end, lon_end)``
-    -> ``{"dtm": km, "dlm": km, "dc": km, "land_fraction": 0..1}`` for ONE path.
+    -> ``{"dtm": km, "dlm": km, "dc": km, "land_fraction": 0..1, "sea_zone": "B" | None, ...}``
+    for ONE path.
 
 ``calculate_path_params_by_azimuth(lat, lon, azimuths_deg, length_km)``
     -> ``{azimuth: {same four keys}}`` for MANY azimuths from one station. Much faster than
-    calling the function above in a loop: the data is indexed once and ``dc`` is shared.
+    calling the function above in a loop: the data is indexed once.
 
 Definitions (as used by ``core.propagation_calculator``)
 --------------------------------------------------------
 dtm            longest continuous LAND section (inland + coastal) of the path, km
-dlm            longest continuous INLAND section (zone A2) of the path, km. Inland = land
-               farther than ``inland_threshold_km`` (default 50 km) from the coastline
-dc             distance from the START point to the nearest coastline, km
+dlm            longest continuous INLAND section (zone A2) of the path, km. Land is coastal
+               (zone A1) only if it is BOTH within ``inland_threshold_km`` (default 50 km) of the
+               coastline AND not more than ``a1_alt_limit_m`` (default 100 m) above the water
+               level (needs a DEM; without one the altitude rule cannot be applied and the result
+               says so in ``alt_rule``). Every other land sample is inland.
+dc             distance from the START point to the coast IN THE DIRECTION OF THE PATH, km: the
+               distance along the path to the first land -> water transition. 0 when the start is
+               not on land; the full path length when the path never reaches water.
+               (``dc_nearest`` = the old direction-independent distance to the nearest coastline,
+               kept for information only.)
 land_fraction  land samples / all samples (0..1)
+sea_zone       "B" when ALL the water along the path is the Caspian Sea north of 30 deg N (cold
+               sea, Eq. 30a), else None (the station's zone decides, as before). Only matters for
+               100-790 MHz (Eq. 30a/30b). A path crossing both cold and warm sea is warm.
+alt_rule       "DEM" or "distance only (...)": how the A1 100 m rule was applied.
 
 How lengths are measured
 ------------------------
@@ -36,7 +48,7 @@ from ``Geod.inv`` (WGS84, metres).
 
 Limitations (screening-level, like the rest of the border/zone helpers)
 -----------------------------------------------------------------------
-* "Inland" is a distance-from-coast approximation (the Recommendation also uses terrain height).
+* Without a DEM "inland" is a distance-from-coast approximation only (see ``alt_rule``).
 * Natural Earth is a cartographic dataset, not a legal one; small lakes/rivers count as land.
 * Coastline lookups assume the path does not cross the antimeridian within the search window.
 
@@ -56,6 +68,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 import numpy as np
 
 from core.app_paths import get_resource_path
+from core.water_levels import caspian_cold_mask, water_level_array
 
 try:
     import shapely
@@ -99,6 +112,8 @@ __all__ = [
 
 DEFAULT_STEP_KM = 1.0
 DEFAULT_INLAND_THRESHOLD_KM = 50.0
+DEFAULT_A1_ALT_LIMIT_M = 100.0     # zone A1: at most this far above the (sea or lake) water level
+_DEM_VOID_FLOOR_M = -500.0         # same void threshold as core.terrain_diffraction
 DEFAULT_MAX_POINTS = 3000          # per path; the step grows for very long paths
 _KM_PER_DEG = 111.2                # only used to size search windows, never for results
 
@@ -387,6 +402,61 @@ def _distance_to_coast_km(lon: float, lat: float, first_radius_km: float = 150.0
 
 
 # ===========================================================================
+# DEM access (only needed for the 100 m altitude rule of zone A1)
+# ===========================================================================
+ElevationFn = Callable[[np.ndarray, np.ndarray], np.ndarray]
+
+
+class _DemSampler:
+    """Vectorised elevation lookups in a single-band EPSG:4326 GeoTIFF. NaN = no data."""
+
+    def __init__(self, dem_path: str):
+        import rasterio                                  # optional dependency
+        self._src = rasterio.open(dem_path)
+
+    def __call__(self, lons: np.ndarray, lats: np.ndarray) -> np.ndarray:
+        lons = np.asarray(lons, dtype=float)
+        lats = np.asarray(lats, dtype=float)
+        out = np.full(lons.shape, np.nan)
+        b = self._src.bounds
+        inside = (lons >= b.left) & (lons <= b.right) & (lats >= b.bottom) & (lats <= b.top)
+        if inside.any():
+            vals = np.array([v[0] for v in self._src.sample(zip(lons[inside], lats[inside]))],
+                            dtype=float)
+            if self._src.nodata is not None:
+                vals[vals == self._src.nodata] = np.nan
+            vals[vals < _DEM_VOID_FLOOR_M] = np.nan
+            out[inside] = vals
+        return out
+
+    def close(self) -> None:
+        try:
+            self._src.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _make_elevation_source(dem_path: Optional[str], elevation_fn: Optional[ElevationFn]
+                           ) -> Tuple[Optional[ElevationFn], Optional[_DemSampler], str]:
+    """(function, object to close, alt_rule text). Never raises: a missing / unreadable DEM only
+    switches the altitude rule off, and ``alt_rule`` says so (the caller reports it)."""
+    if elevation_fn is not None:
+        return elevation_fn, None, "DEM"
+    if not dem_path:
+        return None, None, "distance only (no DEM given)"
+    if not os.path.isfile(dem_path):
+        _dbg(f"DEM not found: {dem_path} - the 100 m altitude rule is NOT applied", logging.WARNING)
+        return None, None, f"distance only (DEM not found: {dem_path})"
+    try:
+        sampler = _DemSampler(dem_path)
+    except Exception as ex:  # noqa: BLE001 - rasterio missing, unreadable file...
+        _dbg(f"DEM could not be opened ({type(ex).__name__}: {ex}) - the 100 m altitude rule is "
+             "NOT applied", logging.WARNING)
+        return None, None, f"distance only (DEM unusable: {type(ex).__name__}: {ex})"
+    return sampler, sampler, "DEM"
+
+
+# ===========================================================================
 # Path sampling and run-length metrics
 # ===========================================================================
 def _sample_path(geod: "Geod", lat1: float, lon1: float, lat2: float, lon2: float,
@@ -424,36 +494,79 @@ class _Station:
     """Everything shared by all paths that start at one earth station."""
 
     def __init__(self, lat: float, lon: float, reach_km: float, inland_threshold_km: float,
-                 need_inland: bool):
+                 need_inland: bool, elevation_fn: Optional[ElevationFn] = None,
+                 a1_alt_limit_m: float = DEFAULT_A1_ALT_LIMIT_M, alt_rule: str = "DEM"):
         self.lat, self.lon = lat, lon
         self.threshold = inland_threshold_km
         self.coast: Optional[_CoastIndex] = None
-        # dc: exact search, independent of the window below.
-        self.dc = _distance_to_coast_km(lon, lat)
+        self.elevation_fn = elevation_fn
+        self.a1_alt_limit_m = a1_alt_limit_m
+        self.alt_rule = alt_rule if elevation_fn is not None else (
+            alt_rule if alt_rule.startswith("distance only") else "distance only (no DEM given)")
+        # Nearest coastline in ANY direction: information only. The dc used by the calculation is
+        # measured along each path (see path()).
+        self.dc_nearest = _distance_to_coast_km(lon, lat)
         if need_inland:
             self.coast = _CoastIndex(lon, lat, reach_km + inland_threshold_km + 25.0)
 
+    @staticmethod
+    def _dc_along_path(land: np.ndarray, cum_m: np.ndarray) -> float:
+        """Distance (km) from the start to the coast in the direction of the path: the first
+        land -> water transition. 0 if the start is not on land; the whole path if it stays on land."""
+        if len(land) == 0 or not bool(land[0]):
+            return 0.0
+        water = np.flatnonzero(~land)
+        if water.size == 0:
+            return float(cum_m[-1]) / 1000.0
+        i = int(water[0])                                   # first water sample; i >= 1 here
+        return 0.5 * float(cum_m[i - 1] + cum_m[i]) / 1000.0
+
+    @staticmethod
+    def _sea_zone(land: np.ndarray, lons: np.ndarray, lats: np.ndarray) -> Optional[str]:
+        """'B' (cold sea) when every water sample of the path is Caspian water north of 30 N."""
+        water = ~land
+        if not water.any():
+            return None
+        return "B" if bool(caspian_cold_mask(lons[water], lats[water]).all()) else None
+
     def path(self, geod: "Geod", lat2: float, lon2: float, step_km: float,
-             max_points: int) -> Dict[str, float]:
+             max_points: int) -> Dict[str, Any]:
         lons, lats, cum, total_m = _sample_path(geod, self.lat, self.lon, lat2, lon2,
                                                 step_km, max_points)
         land = _land_mask(lons, lats)
         dtm = _longest_run_km(land, cum)
+        dc = self._dc_along_path(land, cum)
+        n_high = 0
         if self.coast is None:
             dlm = dtm
         else:
             near = self.coast.nearest_km(lons, lats, self.threshold) < np.inf
-            dlm = _longest_run_km(land & ~near, cum)
-        result = {"dtm": dtm, "dlm": dlm, "dc": float(self.dc),
-                  "land_fraction": float(land.sum()) / float(len(land))}
+            cand = land & near                               # coastal by distance
+            a1 = cand
+            if self.elevation_fn is not None and cand.any():
+                z = np.full(len(lons), np.nan)
+                z[cand] = self.elevation_fn(lons[cand], lats[cand])
+                rel = z - water_level_array(lons, lats)      # height above the adjacent water level
+                too_high = cand & np.isfinite(rel) & (rel > self.a1_alt_limit_m)
+                n_high = int(too_high.sum())
+                a1 = cand & ~too_high                        # unknown height: distance rule only
+            dlm = _longest_run_km(land & ~a1, cum)
+        sea_zone = self._sea_zone(land, lons, lats)
+        result = {"dtm": dtm, "dlm": dlm, "dc": float(dc),
+                  "land_fraction": float(land.sum()) / float(len(land)),
+                  "dc_nearest": float(self.dc_nearest), "sea_zone": sea_zone,
+                  "alt_rule": self.alt_rule}
         # Log every path when it is a handful, otherwise only the first one (a sample).
         self._n_logged = getattr(self, "_n_logged", 0) + 1
         if self._n_logged <= 3:
             _dbg(f"_Station.path: sample path #{self._n_logged}: start=({self.lat:.5f}, {self.lon:.5f}) "
                  f"end=({lat2:.5f}, {lon2:.5f}) length={total_m / 1000.0:.1f} km, "
                  f"{len(land)} samples, {int(land.sum())} on land, "
-                 f"inland check={'ON' if self.coast is not None else 'OFF'} -> "
-                 f"dtm={dtm:.3f} km, dlm={dlm:.3f} km, dc={self.dc:.3f} km, "
+                 f"inland check={'ON' if self.coast is not None else 'OFF'} "
+                 f"(A1 altitude rule: {self.alt_rule}; {n_high} coastal samples above "
+                 f"{self.a1_alt_limit_m:g} m) -> "
+                 f"dtm={dtm:.3f} km, dlm={dlm:.3f} km, dc={dc:.3f} km (nearest any direction "
+                 f"{self.dc_nearest:.3f} km), sea_zone={sea_zone}, "
                  f"land_fraction={result['land_fraction']:.4f}")
             if not land.any():
                 _dbg("_Station.path: WARNING - not a single sample of this path is on land. "
@@ -475,10 +588,16 @@ def _check_coords(lat: float, lon: float, what: str) -> None:
 def calculate_path_params(lat_start: float, lon_start: float, lat_end: float, lon_end: float, *,
                           step_km: float = DEFAULT_STEP_KM,
                           inland_threshold_km: Optional[float] = DEFAULT_INLAND_THRESHOLD_KM,
-                          max_points: int = DEFAULT_MAX_POINTS) -> Dict[str, float]:
+                          max_points: int = DEFAULT_MAX_POINTS,
+                          dem_path: Optional[str] = None,
+                          elevation_fn: Optional[ElevationFn] = None,
+                          a1_alt_limit_m: float = DEFAULT_A1_ALT_LIMIT_M) -> Dict[str, Any]:
     """Path composition of the great-circle path start -> end.
 
-    Returns ``{"dtm": km, "dlm": km, "dc": km, "land_fraction": 0..1}``.
+    Returns ``{"dtm": km, "dlm": km, "dc": km, "land_fraction": 0..1, "dc_nearest": km,
+    "sea_zone": "B" | None, "alt_rule": str}``.
+    ``dem_path`` (GeoTIFF) or ``elevation_fn(lons, lats) -> metres`` enables the zone-A1 altitude
+    rule (<= ``a1_alt_limit_m`` above the water level); without either only the distance rule is used.
 
     ``inland_threshold_km``: land closer than this to the coast is "coastal" and does not count
     towards dlm. Pass ``None`` (or 0) for the simple variant dlm == dtm.
@@ -496,8 +615,14 @@ def calculate_path_params(lat_start: float, lon_start: float, lat_end: float, lo
     geod = Geod(ellps="WGS84")
     reach_km = geod.inv(lon_start, lat_start, lon_end, lat_end)[2] / 1000.0
     need_inland = bool(inland_threshold_km and inland_threshold_km > 0)
-    st = _Station(lat_start, lon_start, reach_km, float(inland_threshold_km or 0.0), need_inland)
-    return st.path(geod, lat_end, lon_end, step_km, max_points)
+    fn, closer, alt_rule = _make_elevation_source(dem_path, elevation_fn)
+    try:
+        st = _Station(lat_start, lon_start, reach_km, float(inland_threshold_km or 0.0), need_inland,
+                      fn, float(a1_alt_limit_m), alt_rule)
+        return st.path(geod, lat_end, lon_end, step_km, max_points)
+    finally:
+        if closer is not None:
+            closer.close()
 
 
 def calculate_path_params_by_azimuth(lat: float, lon: float, azimuths_deg: Iterable[float],
@@ -505,12 +630,18 @@ def calculate_path_params_by_azimuth(lat: float, lon: float, azimuths_deg: Itera
                                      step_km: float = DEFAULT_STEP_KM,
                                      inland_threshold_km: Optional[float] = DEFAULT_INLAND_THRESHOLD_KM,
                                      max_points: int = DEFAULT_MAX_POINTS,
-                                     progress: Optional[Callable[[int, int], None]] = None
-                                     ) -> Dict[float, Dict[str, float]]:
+                                     progress: Optional[Callable[[int, int], None]] = None,
+                                     dem_path: Optional[str] = None,
+                                     elevation_fn: Optional[ElevationFn] = None,
+                                     a1_alt_limit_m: float = DEFAULT_A1_ALT_LIMIT_M
+                                     ) -> Dict[float, Dict[str, Any]]:
     """Path composition along a ray of ``length_km`` for every azimuth (degrees, 0 = North,
-    clockwise) from one station. ``{azimuth: {"dtm", "dlm", "dc", "land_fraction"}}``.
+    clockwise) from one station. ``{azimuth: {"dtm", "dlm", "dc", "land_fraction", "dc_nearest",
+    "sea_zone", "alt_rule"}}``. ``dc`` is measured along each azimuth (see module docstring).
+    ``dem_path`` / ``elevation_fn`` / ``a1_alt_limit_m``: the zone-A1 altitude rule (see
+    ``calculate_path_params``).
 
-    The land / coastline data is indexed once and ``dc`` is computed once, so this is far
+    The land / coastline data is indexed once, so this is far
     cheaper than ``calculate_path_params`` in a loop. ``progress(done, total)`` is optional and
     is called from the calling thread.
     """
@@ -523,12 +654,18 @@ def calculate_path_params_by_azimuth(lat: float, lon: float, azimuths_deg: Itera
     az_list = [float(a) for a in azimuths_deg]
     geod = Geod(ellps="WGS84")
     need_inland = bool(inland_threshold_km and inland_threshold_km > 0)
-    st = _Station(lat, lon, length_km, float(inland_threshold_km or 0.0), need_inland)
-    _land()                                                  # load now so errors surface early
-    out: Dict[float, Dict[str, float]] = {}
-    for i, az in enumerate(az_list, 1):
-        end_lon, end_lat, _ = geod.fwd(lon, lat, az, length_km * 1000.0)
-        out[az] = st.path(geod, end_lat, end_lon, step_km, max_points)
-        if progress is not None:
-            progress(i, len(az_list))
-    return out
+    fn, closer, alt_rule = _make_elevation_source(dem_path, elevation_fn)
+    try:
+        st = _Station(lat, lon, length_km, float(inland_threshold_km or 0.0), need_inland,
+                      fn, float(a1_alt_limit_m), alt_rule)
+        _land()                                              # load now so errors surface early
+        out: Dict[float, Dict[str, Any]] = {}
+        for i, az in enumerate(az_list, 1):
+            end_lon, end_lat, _ = geod.fwd(lon, lat, az, length_km * 1000.0)
+            out[az] = st.path(geod, end_lat, end_lon, step_km, max_points)
+            if progress is not None:
+                progress(i, len(az_list))
+        return out
+    finally:
+        if closer is not None:
+            closer.close()

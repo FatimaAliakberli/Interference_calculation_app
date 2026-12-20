@@ -2,7 +2,7 @@
 """
 core/itu_import.py — Parse an ITU SNS filing database (.mdb, Jet/Access
 format) and extract earth-station parameters for auto-population of the
-Link Budget Calculator wizard (app.py's "Import from ITU filing database"
+Interference Calculator wizard (app.py's "Import from ITU filing database"
 section, ahead of Step 1).
 
 Reads five tables from an exported ITU SNS Access database (see the ITU
@@ -18,9 +18,16 @@ the SNS data items"):
                different ID space, from the earth station's.
     non_geo  — Non-geostationary (NGSO) satellite notices: sat_name,
                again under the SATELLITE's own ntc_id.
-    grp      — Frequency groups (freq_min / freq_max in MHz, pwr_max in
-               dBW), keyed by the EARTH STATION's ntc_id (same notice as
+    grp      — Frequency groups (freq_min / freq_max in MHz, pwr_max = maximum
+               TOTAL peak envelope/aggregate power in dBW, and bdwdth = assigned
+               band in kHz), keyed by the EARTH STATION's ntc_id (same notice as
                e_stn — this FK is genuine).
+    emiss    — Emissions of a group (keyed by grp_id, several rows per group,
+               seq_emiss): pwr_ds_max = maximum power DENSITY in dBW/Hz and
+               pep_max = maximum peak envelope power in dBW. This is where the
+               filing's maximum power density lives (NOT in grp). It is used for
+               Appendix 7's Pt = pwr_ds_max + 10*log10(B) (see
+               pt_from_power_density). Optional table.
     e_ant    — Earth station antennas (gain in dBi, diameter in m,
                emi_rcp direction E/R), keyed by the EARTH STATION's
                ntc_id (same notice as e_stn — this FK is genuine too).
@@ -83,6 +90,7 @@ whatever OS the user is on.
 """
 import io
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -119,6 +127,26 @@ class ItuImportError(Exception):
     pass
 
 
+class _Tables(dict):
+    """The dict of DataFrames every backend returns ({"e_stn": df|None, ...}) plus diagnostics.
+
+    It behaves exactly like the plain dict it replaces, and adds:
+
+    * ``failed``   {table: reason} - tables that EXIST in the file but could not be read by the
+      backend that produced this result (parser exception). A table that is simply absent is
+      NOT listed here: it is just None. This distinction is what lets load_mdb() try the next
+      backend instead of silently continuing without, e.g., the ``emiss`` power-density table.
+    * ``backend``  label of the backend that produced it.
+    * ``warnings`` ready-to-display texts for tables that no backend could read.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.failed = {}
+        self.backend = None
+        self.warnings = []
+
+
 # ---------------------------------------------------------------------------
 # Table name aliasing — table names vary between SNS exports (this is
 # what fixes the "Table 'non_geo' was not found" issue: some exports
@@ -134,6 +162,7 @@ _TABLE_ALIASES = {
     "non_geo": ("non_geo", "ngeo", "non_gso", "ngso", "nongeo"),
     "grp": ("grp", "freq_grp", "frequency_grp"),
     "e_ant": ("e_ant", "eant", "ant", "e_antenna", "antenna"),
+    "emiss": ("emiss", "emission", "emissions"),
 }
 _WANTED_TABLES = tuple(_TABLE_ALIASES.keys())
 _CRITICAL_TABLES = ("e_stn",)  # only these block the import if missing
@@ -169,7 +198,7 @@ def _read_via_access_parser(mdb_path):
     except Exception:
         catalog_names = []
 
-    tables = {}
+    tables = _Tables()
     for wanted in _WANTED_TABLES:
         real_name = _resolve_table_name(catalog_names, wanted)
         if real_name is None:
@@ -177,9 +206,20 @@ def _read_via_access_parser(mdb_path):
             continue
         try:
             raw = db.parse_table(real_name)  # {column: [values...]}, table[col][row]
-            tables[wanted] = pd.DataFrame(dict(raw))
-        except Exception:
+            df = pd.DataFrame(dict(raw))
+        except Exception as ex:  # noqa: BLE001 - recorded, never silent (see _Tables.failed)
+            _log.warning("access-parser could not read table %r: %s", real_name, ex, exc_info=True)
             tables[wanted] = None
+            tables.failed[wanted] = f"{type(ex).__name__}: {ex}"
+            continue
+        if len(df.columns) == 0:
+            # The table is in the catalog but came back with no columns at all: the parser
+            # lost it. (A table with columns and zero rows is legitimately empty and kept.)
+            _log.warning("access-parser returned no columns for table %r", real_name)
+            tables[wanted] = None
+            tables.failed[wanted] = "the parser returned a table without columns"
+            continue
+        tables[wanted] = df
     return tables
 
 
@@ -212,7 +252,7 @@ def _read_via_mdbtools(mdb_path):
         except Exception:
             available_names = []
 
-    tables = {}
+    tables = _Tables()
     for wanted in _WANTED_TABLES:
         if available_names:
             real_name = _resolve_table_name(available_names, wanted)
@@ -227,16 +267,20 @@ def _read_via_mdbtools(mdb_path):
                 ["mdb-export", mdb_path, real_name],
                 capture_output=True, text=True, check=True,
             )
-        except subprocess.CalledProcessError:
+        except subprocess.CalledProcessError as ex:
+            _log.warning("mdb-export could not read table %r: %s", real_name, ex)
             tables[wanted] = None
+            tables.failed[wanted] = f"mdb-export failed: {ex}"
             continue
         if not result.stdout.strip():
             tables[wanted] = pd.DataFrame()
             continue
         try:
             tables[wanted] = pd.read_csv(io.StringIO(result.stdout))
-        except Exception:
+        except Exception as ex:  # noqa: BLE001
+            _log.warning("mdb-export output of table %r could not be parsed: %s", real_name, ex)
             tables[wanted] = None
+            tables.failed[wanted] = f"{type(ex).__name__}: {ex}"
     return tables
 
 
@@ -261,7 +305,7 @@ def _read_via_pyodbc(mdb_path):
     try:
         cursor = conn.cursor()
         available_names = [r.table_name for r in cursor.tables(tableType="TABLE")]
-        tables = {}
+        tables = _Tables()
         for wanted in _WANTED_TABLES:
             real = _resolve_table_name(available_names, wanted)
             if real is None:
@@ -269,8 +313,10 @@ def _read_via_pyodbc(mdb_path):
                 continue
             try:
                 tables[wanted] = pd.read_sql(f"SELECT * FROM [{real}]", conn)
-            except Exception:
+            except Exception as ex:  # noqa: BLE001
+                _log.warning("pyodbc could not read table %r: %s", real, ex)
                 tables[wanted] = None
+                tables.failed[wanted] = f"{type(ex).__name__}: {ex}"
         return tables
     finally:
         conn.close()
@@ -380,7 +426,10 @@ def load_mdb(file_bytes, filename_hint="upload.mdb"):
             tmp.write(file_bytes)
             tmp_path = tmp.name
 
+        best = None   # first backend result with a usable e_stn (a _Tables)
         for backend_label, backend_fn, is_available in _BACKENDS:
+            if best is not None and not best.failed:
+                break   # everything that exists in the file has been read
             if not is_available():
                 attempts.append(f"{backend_label}: not installed / not on PATH")
                 continue
@@ -391,9 +440,38 @@ def load_mdb(file_bytes, filename_hint="upload.mdb"):
                 continue
 
             e_stn = tables.get("e_stn")
-            if e_stn is not None and len(e_stn) > 0:
-                return tables
-            attempts.append(f"{backend_label}: opened the file, but found no usable 'e_stn' table")
+            if e_stn is None or len(e_stn) == 0:
+                attempts.append(f"{backend_label}: opened the file, but found no usable 'e_stn' table")
+                continue
+            if not isinstance(tables, _Tables):
+                tables = _Tables(tables)
+            tables.backend = backend_label
+            if best is None:
+                best = tables
+                continue
+            # An earlier backend could not read some tables that exist in the file (e.g. emiss,
+            # which holds the power density): take them from this backend instead.
+            for name in list(best.failed):
+                df = tables.get(name)
+                if df is not None and name not in tables.failed:
+                    _log.info("Table %r: %s failed (%s); read with %s instead",
+                              name, best.backend, best.failed[name], backend_label)
+                    best[name] = df
+                    del best.failed[name]
+
+        if best is not None:
+            for name, why in best.failed.items():
+                msg = (f"Table '{name}' exists in the file but could not be read "
+                       f"({best.backend}: {why}).")
+                if name == "emiss":
+                    msg += (" The maximum power density (emiss.pwr_ds_max) is therefore unavailable, "
+                            "so Pt falls back to grp.pwr_max (TOTAL power), which can be tens of dB "
+                            "higher than the Appendix 7 value (density + 10*log10(B)). Install another "
+                            "reader (mdbtools, or pyodbc + the Access Database Engine) or enter Pt "
+                            "by hand.")
+                best.warnings.append(msg)
+                _log.warning(msg)
+            return best
 
         raise ItuImportError(
             f"Could not read an earth-station table from {filename_hint!r} with any available backend:\n"
@@ -873,9 +951,96 @@ def extract_antenna_data(ntc_id, e_ant_df, emi_rcp=None, beam_name=None):
 # ---------------------------------------------------------------------------
 
 _PWR_MAX_COLUMNS = ("pwr_max", "power_max", "max_power", "p_max")
+# ITU SNS schema (confirmed): grp.pwr_max is the maximum TOTAL peak envelope / aggregate power in
+# dBW (not a density). No unit conversion is needed for it.
+PWR_MAX_UNIT_NOTE = ("grp.pwr_max = maximum total peak envelope/aggregate power (dBW), "
+                     "ITU SNS schema; used as total dBW without conversion.")
+
+# Maximum power DENSITY (dBW/Hz). ITU SNS schema (confirmed): emiss.pwr_ds_max, one row per
+# emission of a group (emiss.grp_id -> grp.grp_id). Some exports/synthetic files carry it
+# directly in grp, so grp is only a FALLBACK when no emiss row is available.
+# RR Appendix 7 defines Pt as the maximum power in the reference bandwidth B of the
+# interfered-with station, so Pt is DERIVED from the density:
+#     Pt = pwr_ds_max + 10*log10(B)      (see pt_from_power_density)
+# No other limit is applied (literal formula, as specified by the supervisor).
+_PWR_DENS_COLUMNS = ("pwr_ds_max", "pwr_dens_max", "pwr_dens", "pwr_density_max",
+                     "max_pwr_dens", "max_power_density", "power_density_max")
+# Maximum peak envelope power of an emission (dBW). emiss.pep_max; older layouts: pwr_tot_pk.
+# Read for information only - it is NOT used to derive Pt.
+_PEP_MAX_COLUMNS = ("pep_max", "pwr_tot_pk")
+PWR_DENS_NOTE = ("Power density = emiss.pwr_ds_max (dBW/Hz, ITU SNS schema); "
+                 "Pt = density + 10*log10(B).")
 
 
-def extract_group_data(ntc_id, grp_df, freq_mode="average"):
+def pt_from_power_density(density_dbw_hz, bandwidth_hz):
+    """Pt (dBW) = maximum power density (dBW/Hz) + 10*log10(B / 1 Hz).
+
+    ``bandwidth_hz`` is the victim's reference bandwidth B (RR Appendix 7: Pt is the maximum
+    power in B). Returns None when either value is missing / non-positive / not finite.
+    """
+    try:
+        d, b = float(density_dbw_hz), float(bandwidth_hz)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(d) and math.isfinite(b)) or b <= 0.0:
+        return None
+    return d + 10.0 * math.log10(b)
+
+
+def emission_power_for_group(emiss_df, grp_id):
+    """Worst-case power figures of the ``emiss`` rows of one group (emiss.grp_id == grp_id).
+
+    Returns {"pwr_dens_dbw_hz", "pep_max_dbw", "emiss_rows"}. A group can carry several emissions
+    (seq_emiss); the MAXIMUM density and the MAXIMUM peak power over them are taken (worst case
+    for interference). Values are None when the table / column / group is missing or blank.
+    """
+    out = {"pwr_dens_dbw_hz": None, "pep_max_dbw": None, "emiss_rows": 0}
+    if emiss_df is None or grp_id is None or len(emiss_df) == 0:
+        return out
+    gid_col = _get_col(emiss_df, "grp_id")
+    if gid_col is None:
+        return out
+    try:
+        gid = float(grp_id)
+    except (TypeError, ValueError):
+        return out
+    keep = [(_to_float_or_none(v) == gid) for v in emiss_df[gid_col]]
+    rows = emiss_df[keep]
+    out["emiss_rows"] = int(len(rows))
+    if len(rows) == 0:
+        return out
+    for key, cands in (("pwr_dens_dbw_hz", _PWR_DENS_COLUMNS), ("pep_max_dbw", _PEP_MAX_COLUMNS)):
+        col = _get_col(emiss_df, *cands)
+        if col is None:
+            continue
+        vals = [v for v in (_to_float_or_none(x) for x in rows[col]) if v is not None]
+        if vals:
+            out[key] = max(vals)
+    return out
+
+
+def _group_power_fields(row, grp_df, emiss_df, grp_id):
+    """Power density (dBW/Hz) and peak power (dBW) of one grp row.
+
+    Preferred source: the ``emiss`` table (ITU SNS: emiss.pwr_ds_max / emiss.pep_max, via grp_id).
+    Fallback: a column of the same name in the grp row itself. "pwr_dens_source" is "emiss",
+    "grp" or None.
+    """
+    em = emission_power_for_group(emiss_df, grp_id)
+    dens, pep, src = em["pwr_dens_dbw_hz"], em["pep_max_dbw"], ("emiss" if em["pwr_dens_dbw_hz"] is not None else None)
+    if dens is None:
+        dcol = _get_col(grp_df, *_PWR_DENS_COLUMNS)
+        if dcol is not None:
+            dens = _to_float_or_none(row[dcol])
+            src = "grp" if dens is not None else None
+    if pep is None:
+        pcol = _get_col(grp_df, *_PEP_MAX_COLUMNS)
+        if pcol is not None:
+            pep = _to_float_or_none(row[pcol])
+    return {"pwr_dens_dbw_hz": dens, "pep_max_dbw": pep, "pwr_dens_source": src}
+
+
+def extract_group_data(ntc_id, grp_df, freq_mode="average", emiss_df=None):
     """
     Find the grp table row(s) matching ntc_id and return frequency (GHz,
     converted from freq_min/freq_max in MHz) AND maximum transmit power
@@ -883,6 +1048,9 @@ def extract_group_data(ntc_id, grp_df, freq_mode="average"):
 
     freq_mode: "average" (default — mean of freq_min and freq_max) or
     "min" (just freq_min).
+    emiss_df: optional ``emiss`` table; when given, the group's maximum power density
+    (pwr_ds_max, dBW/Hz) and peak power (pep_max, dBW) are read from it via grp_id (grp columns
+    of the same name are only a fallback).
 
     If more than one grp row matches the same ntc_id (multiple frequency
     groups on the same notice), the first is used; match_count tells the
@@ -932,11 +1100,18 @@ def extract_group_data(ntc_id, grp_df, freq_mode="average"):
         except (TypeError, ValueError):
             pwr_max_dbw = None
 
+    grp_id_col0 = _get_col(grp_df, *_GRP_ID_COLUMNS)
+    grp_id0 = _to_float_or_none(row[grp_id_col0]) if grp_id_col0 is not None else None
+    power = _group_power_fields(row, grp_df, emiss_df, grp_id0)
+
     return {
         "freq_ghz": freq_mhz / 1000.0,
         "freq_min_mhz": fmin,
         "freq_max_mhz": fmax,
         "pwr_max_dbw": pwr_max_dbw,
+        "pwr_dens_dbw_hz": power["pwr_dens_dbw_hz"],
+        "pep_max_dbw": power["pep_max_dbw"],
+        "pwr_dens_source": power["pwr_dens_source"],
         "match_count": len(matches),
     }
 
@@ -963,12 +1138,19 @@ _NOISE_T_COLUMNS = ("noise_t",)
 # Bandwidth columns of grp, in order of preference: a plain bandwidth first, then the
 # max / min variants of an assigned-bandwidth range (the larger value is the safer
 # one for interference screening, so *_max is tried before *_min).
-_BANDWIDTH_COLUMNS = ("bw", "bandwidth", "bw_max", "b_max", "bw_min", "b_min")
+# ITU SNS schema (confirmed): grp.bdwdth is the assigned frequency band in kHz. It is tried first
+# and converted with a FIXED x1000 (no magnitude guess). The other names are legacy / export
+# variants whose unit is unknown, so they keep the magnitude heuristic of _bandwidth_to_hz.
+_BANDWIDTH_KHZ_COLUMNS = ("bdwdth",)
+_BANDWIDTH_COLUMNS = _BANDWIDTH_KHZ_COLUMNS + ("bw", "bandwidth", "bw_max", "b_max", "bw_min", "b_min")
 
 
-def _bandwidth_to_hz(value):
+def _bandwidth_to_hz(value, unit=None):
     """
     Convert a raw grp bandwidth cell to Hz, or None if it is not a usable positive number.
+
+    ``unit="khz"`` (the SNS grp.bdwdth column) multiplies by 1000 exactly - no guessing. With
+    ``unit=None`` the unit is guessed from the magnitude as described below.
 
     The unit of the raw value is NOT reliable across SNS exports, so it is guessed from
     its magnitude (a heuristic - treat the result as a hint, not a filed fact):
@@ -983,6 +1165,8 @@ def _bandwidth_to_hz(value):
     bw = _to_float_or_none(value)
     if bw is None or bw <= 0:
         return None
+    if unit == "khz":
+        return bw * 1.0e3
     return bw * 1.0e6 if bw < 1000.0 else bw
 
 
@@ -1138,11 +1322,12 @@ def _rows_for_ntc(df, ntc_col, ntc_id):
         return df.iloc[0:0]
 
 
-def extract_all_frequencies(ntc_id, grp_df, e_ant_df=None):
+def extract_all_frequencies(ntc_id, grp_df, e_ant_df=None, emiss_df=None):
     """
     Extract ALL frequency groups (grp rows) for a given ntc_id, with
     transmit/receive classification and, when e_ant_df is given, the matching
-    antenna data.
+    antenna data. When emiss_df (the SNS ``emiss`` table) is given, each group also gets its
+    maximum power density (emiss.pwr_ds_max, dBW/Hz) and peak power (emiss.pep_max, dBW).
 
     ntc_id is the EARTH STATION's own notice id (grp.ntc_id is a genuine FK
     to it — see the module docstring).
@@ -1162,13 +1347,26 @@ def extract_all_frequencies(ntc_id, grp_df, e_ant_df=None):
          "noise_t": float or None,          # grp.noise_t (K) — the receiving
                                             # system noise temperature of THIS
                                             # station's own receive chain
-         "pwr_max_dbw": float or None,      # grp.pwr_max
-         "bandwidth_hz": float or None,     # OCCUPIED bandwidth in Hz = (freq_max - freq_min) * 1e6 / 2
-                                            # (the grp span is the full width, halved here);
-                                            # None when the span is zero (single-frequency group)
+         "pwr_max_dbw": float or None,      # grp.pwr_max = maximum TOTAL power (dBW), SNS schema
+         "pwr_max_note": str,               # PWR_MAX_UNIT_NOTE (carried to the UI)
+         "pwr_dens_dbw_hz": float or None,  # maximum power density (dBW/Hz): emiss.pwr_ds_max
+                                            # (worst case over the group's emissions), else a grp
+                                            # column of that name; Step 5 then derives
+                                            # Pt = density + 10*log10(B victim)
+         "pep_max_dbw": float or None,      # emiss.pep_max (dBW), informational only
+         "pwr_dens_source": str or None,    # "emiss" | "grp" | None
+         "bandwidth_hz": float or None,     # bandwidth in Hz used by the bandwidth correction:
+                                            # grp_bandwidth_hz (the filing's own bandwidth
+                                            # column) when available, otherwise the FULL
+                                            # frequency span (freq_max - freq_min) * 1e6
+                                            # (NOT halved); None when neither exists
+         "bandwidth_source": str or None,   # where bandwidth_hz came from:
+                                            # "grp_bandwidth" | "freq_span" | None
          "grp_bandwidth_hz": float or None, # grp bw/bandwidth/bw_max/... converted to Hz
                                             # (unit guessed from magnitude - _bandwidth_to_hz);
-                                            # informational only, not used by the correction
+                                            # preferred source of bandwidth_hz
+         "span_bandwidth_hz": float or None, # FULL span (freq_max - freq_min) in Hz, or None
+                                            # when the span is zero; fallback source
          "ant_gain_dbi": float or None,     # e_ant.gain = Gmax, NOT Gt/Gr
          "ant_diam_m": float or None}       # e_ant.ant_diam
     EVERY grp row of the notice is returned - none is dropped because of its
@@ -1246,18 +1444,25 @@ def extract_all_frequencies(ntc_id, grp_df, e_ant_df=None):
         # for the unit heuristic). None when grp has no bandwidth column or the cell is blank.
         bw_hz = None
         for bw_col in bw_cols:
-            bw_hz = _bandwidth_to_hz(row[bw_col])
+            unit = "khz" if str(bw_col).strip().lower() in _BANDWIDTH_KHZ_COLUMNS else None
+            bw_hz = _bandwidth_to_hz(row[bw_col], unit)
             if bw_hz is not None:
                 break
 
-        # Occupied bandwidth (Hz) from the frequency span of the group. The span
-        # (freq_max - freq_min) is the full width, so it is divided by 2 to get the bandwidth.
-        # A zero span (single frequency, or only one bound filled) gives None so downstream
-        # code applies no bandwidth correction (safe default).
+        # Bandwidth used by the correction: the filing's own bandwidth column (grp_bandwidth_hz)
+        # when available, otherwise the FULL frequency span (freq_max - freq_min), NOT halved.
+        # A zero span (single frequency, or only one bound filled) gives None, so with no
+        # bandwidth column either, downstream code applies no bandwidth correction.
         freq_min_mhz, freq_max_mhz = lo, hi
-        bandwidth_hz = (freq_max_mhz - freq_min_mhz) * 1e6 
-        if bandwidth_hz <= 0:
-            bandwidth_hz = None
+        span_bandwidth_hz = (freq_max_mhz - freq_min_mhz) * 1e6
+        if span_bandwidth_hz <= 0:
+            span_bandwidth_hz = None
+        if bw_hz is not None:
+            bandwidth_hz, bandwidth_source = bw_hz, "grp_bandwidth"
+        elif span_bandwidth_hz is not None:
+            bandwidth_hz, bandwidth_source = span_bandwidth_hz, "freq_span"
+        else:
+            bandwidth_hz, bandwidth_source = None, None
 
         ant = None
         if e_ant_df is not None:
@@ -1265,6 +1470,8 @@ def extract_all_frequencies(ntc_id, grp_df, e_ant_df=None):
                 ant = extract_antenna_data(ntc_id, e_ant_df, emi_rcp=emi_for_ant, beam_name=beam)
             if ant is None:
                 ant = extract_antenna_data(ntc_id, e_ant_df, emi_rcp=emi_for_ant)
+
+        power = _group_power_fields(row, grp_df, emiss_df, grp_id)
 
         out.append({
             "index": len(out),
@@ -1278,9 +1485,16 @@ def extract_all_frequencies(ntc_id, grp_df, e_ant_df=None):
             "beam_name": beam,
             "noise_t": _to_float_or_none(row[noise_col]) if noise_col is not None else None,
             "pwr_max_dbw": _to_float_or_none(row[pwr_col]) if pwr_col is not None else None,
-            "bandwidth_hz": bandwidth_hz,      # occupied bandwidth in Hz from the freq span, or None
+            "pwr_max_note": PWR_MAX_UNIT_NOTE,
+            "pwr_dens_dbw_hz": power["pwr_dens_dbw_hz"],   # emiss.pwr_ds_max (dBW/Hz)
+            "pep_max_dbw": power["pep_max_dbw"],           # emiss.pep_max (dBW), informational only
+            "pwr_dens_source": power["pwr_dens_source"],   # "emiss" | "grp" | None
+            "bandwidth_hz": bandwidth_hz,      # bandwidth in Hz used downstream: grp bandwidth
+                                               # column, else the FULL freq span, else None
+            "bandwidth_source": bandwidth_source,  # "grp_bandwidth" | "freq_span" | None
             "grp_bandwidth_hz": bw_hz,         # grp bandwidth column in Hz (heuristic unit, see
-                                               # _bandwidth_to_hz) or None; informational
+                                               # _bandwidth_to_hz) or None
+            "span_bandwidth_hz": span_bandwidth_hz,  # FULL freq_max - freq_min in Hz, or None
             "ant_gain_dbi": (ant or {}).get("gain_dbi"),
             "ant_diam_m": (ant or {}).get("ant_diam_m"),
         })

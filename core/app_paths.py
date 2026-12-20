@@ -18,7 +18,7 @@ import os
 import sys
 from pathlib import Path
 
-APP_NAME = "LinkBudgetCalculator"
+APP_NAME = "InterferenceCalculator"
 
 # core/app_paths.py -> core/ -> project root
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -48,14 +48,14 @@ def _user_data_root() -> Path:
         if not base:  # very rare, but keep it writable rather than crash
             base = str(Path.home() / "AppData" / "Local")
         return Path(base) / APP_NAME
-    return Path.home() / ".link_budget_calculator"
+    return Path.home() / ".interference_calculator"
 
 
 def get_user_data_dir(subdir: str = "") -> Path:
     """Writable per-user data directory, created if missing.
 
-    Windows:     %LOCALAPPDATA%/LinkBudgetCalculator[/subdir]
-    Linux/macOS: ~/.link_budget_calculator[/subdir]
+    Windows:     %LOCALAPPDATA%/InterferenceCalculator[/subdir]
+    Linux/macOS: ~/.interference_calculator[/subdir]
     """
     path = _user_data_root()
     if subdir:

@@ -2,7 +2,7 @@
 debug_report.py - the same numbers run_step5_headless.py / debug_step8.py print, written by the
 DESKTOP APP itself every time it calculates, so a surprising result can be explained from the log.
 
-Two reports, both written to  %LOCALAPPDATA%\\LinkBudgetCalculator\\logs\\  AND to app.log:
+Two reports, both written to  %LOCALAPPDATA%\\InterferenceCalculator\\logs\\  AND to app.log:
 
   last_step5_debug.txt   every Step 5 run (one block per frequency): all inputs the calculation really
                          used (zone, horizon DB, Pt after bandwidth correction, Gt geometry / sector,
@@ -82,15 +82,33 @@ def format_step5_block(entry: Dict[str, Any], out: Dict[str, Any]) -> str:
     add("INPUTS ACTUALLY USED")
     add(f"  station            lat {p.get('latitude')}  lon {p.get('longitude')}  altitude {p.get('altitude')} m")
     add(f"  p (time %)         {p.get('p_percent')}      is_transmitter {p.get('is_transmitter')}")
+    add(f"  p source           {p.get('p_source')}")
+    _v = entry.get("victim") or {}
+    if _v:
+        add(f"  victim table row   {_v.get('table')}, {_v.get('band')}, modulation {_v.get('modulation')}   "
+            f"(row p {_v.get('p')} %)")
+    for _pw in p.get("p_warnings") or []:
+        add(f"  p WARNING          {_pw}")
     add(f"  radio-climatic zone {p.get('zone')}   dc {p.get('dc')}   dtm {p.get('dtm')}   dlm {p.get('dlm')}   "
         f"N0 {p.get('N0')}   use_gis_path {p.get('use_gis_path')}")
     add(f"  dmin {p.get('dmin')}   dmax1 {p.get('dmax1')}   step {p.get('step')} km")
     add(f"  mode 2             rain_zone {p.get('rain_zone')}   elevation {p.get('elevation_angle')}   Gx {p.get('gx')}")
     if isinstance(hz, dict):
-        add(f"  horizon profile    grid_id {hz.get('grid_id')}  offset {_g(hz, 'offset_km', 0.0):.2f} km  "
-            f"alt {hz.get('station_alt')} m  {len(hz.get('profile') or {})} azimuths  "
-            f"increment {hz.get('azimuth_increment')} deg")
-        add(f"  horizon DB file    {hz.get('db_path', '(path not recorded - re-run \"Fetch horizon profile\")')}")
+        if hz.get("source") == "dem":
+            k = hz.get("k_factor")
+            add(f"  horizon profile    computed at the station from the DEM  alt {hz.get('station_alt')} m  "
+                f"{len(hz.get('profile') or {})} azimuths  increment {hz.get('azimuth_increment')} deg")
+            add(f"  horizon settings   max {hz.get('max_distance_km')} km  step {hz.get('step_km')} km  "
+                f"start {hz.get('start_km') or hz.get('step_km')} km  antenna {hz.get('antenna_height_m') or 0} m  "
+                f"curvature {'k=%s' % k if k else 'off'}")
+            miss = hz.get("no_data_azimuths") or []
+            add(f"  horizon DEM file   {hz.get('dem_path', '(not recorded)')}"
+                + (f"   NO DATA on {len(miss)} azimuth(s): {miss}" if miss else ""))
+        else:   # profile from a project saved with the old precomputed grid DB
+            add(f"  horizon profile    grid_id {hz.get('grid_id')}  offset {_g(hz, 'offset_km', 0.0):.2f} km  "
+                f"alt {hz.get('station_alt')} m  {len(hz.get('profile') or {})} azimuths  "
+                f"increment {hz.get('azimuth_increment')} deg   (LEGACY grid-DB profile - recompute it)")
+            add(f"  horizon DB file    {hz.get('db_path', '(path not recorded)')}")
     else:
         add(f"  horizon profile    NONE -> manual eps_h={p.get('eps_h')} dh={p.get('dh')} at every azimuth")
     add("")
@@ -199,7 +217,7 @@ def format_step9_block(job: Dict[str, Any], rows: List[Dict[str, Any]], home_cou
     add(f"  I/N limit            {_n(limit)} dB    (= Pr(p) - N,  Te = {te} K,  B = {b} Hz)")
     add(f"  Pt used              {_n(job.get('pt'))} dBW     Gx used {_n(job.get('gx'))} dBi    "
         f"Gt default {job.get('gt_default')}")
-    add(f"  zone {p.get('zone')}   p {p.get('p_percent')} %   N0 {p.get('N0')}   is_transmitter {p.get('is_transmitter')}")
+    add(f"  zone {p.get('zone')}   p {p.get('p_percent')} % ({p.get('p_source')})   N0 {p.get('N0')}   is_transmitter {p.get('is_transmitter')}")
     add(f"  diffraction recheck  {job.get('diff_cfg')}")
     if warning:
         add(f"  !! border lookup WARNING: {warning}")

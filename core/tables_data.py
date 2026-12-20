@@ -53,6 +53,19 @@ SHEET_TABLE_9 = "Bidirectional Transmitting ES"  # Tables 9a-9b
 
 ALL_SHEETS = (SHEET_TABLE_7, SHEET_TABLE_8, SHEET_TABLE_9)
 
+# Table 8 (receiving earth station) lists the power of the TERRESTRIAL transmitter that would
+# interfere with the earth station. In the workbook it sits in two columns (see its README sheet:
+# "Pt-A / Pt-N (dBW): Terrestrial station power in B, for modulation A / N (Tables 8)"), next to
+# the terrestrial e.i.r.p. "E-A / E-N". RR Appendix 7: the A / N sub-rows of E and Pt describe the
+# TERRESTRIAL station (A = analogue, N = digital); they are NOT the earth station's modulation,
+# which is the separate "Modulation at earth station" row (workbook column "Modulation").
+PT_A_COLUMN = "Pt-A (dBW)"
+PT_N_COLUMN = "Pt-N (dBW)"
+E_A_COLUMN = "E-A (dBW)"
+E_N_COLUMN = "E-N (dBW)"
+# The terrestrial station's modulation policy used to pick Pt-A or Pt-N (see terrestrial_pt()).
+TERRESTRIAL_MODULATIONS = ("WORST", "A", "N")
+
 # Short aliases so callers can say "7", "8", "9" instead of the full sheet name.
 _SHEET_ALIASES = {
     "7": SHEET_TABLE_7, "table 7": SHEET_TABLE_7, "tx": SHEET_TABLE_7,
@@ -374,14 +387,25 @@ def get_victim_parameters(sheet_name: str, frequency_ghz: float, **filters) -> l
     (on-axis) and 'Gr' (horizon) are both included since which one is
     "the" horizon gain depends on the Annex 5 off-axis procedure, not on
     this lookup alone - the caller decides which column applies.
+
+    In Tables 7 and 8 "Gx (dBi)" is the gain of the TERRESTRIAL station (not of the earth
+    station). Rows also carry the Table 8 terrestrial transmitter powers "Pt-A (dBW)" /
+    "Pt-N (dBW)" (and the e.i.r.p.s "E-A" / "E-N"), plus the criteria NL, Ms, W (and p0, n, p)
+    needed to derive a blank Pr(p). Pick the Pt of a row with terrestrial_pt(): it is the Pt that
+    belongs in Lb(p) and L(p) for a RECEIVING earth station - the earth station's own transmit
+    power does not.
     """
     entries = lookup_entries(sheet_name, frequency_ghz=frequency_ghz, **filters)
     keep_cols = ["Table", "Frequency Band", "Space Service Designation",
                  "Terrestrial Service Designation", "Modulation", "Orbit",
                  "Gx (dBi)", "Gm (dBi)", "Gr (dBi)", "Emin (deg)",
-                 "Te (K)", "B (Hz)", "Pr(p) (dBW)", "Notes"]
+                 "Te (K)", "B (Hz)", "Pr(p) (dBW)",
+                 "p0 (%)", "n", "p (%)", "NL (dB)", "Ms (dB)", "W (dB)",
+                 PT_A_COLUMN, PT_N_COLUMN, E_A_COLUMN, E_N_COLUMN, "Notes"]
     numeric_cols = ("Gx (dBi)", "Gm (dBi)", "Gr (dBi)", "Emin (deg)",
-                     "Te (K)", "B (Hz)", "Pr(p) (dBW)")
+                    "Te (K)", "B (Hz)", "Pr(p) (dBW)",
+                    "p0 (%)", "n", "p (%)", "NL (dB)", "Ms (dB)", "W (dB)",
+                    PT_A_COLUMN, PT_N_COLUMN, E_A_COLUMN, E_N_COLUMN)
     out = []
     for e in entries:
         row = {k: e.get(k) for k in keep_cols}
@@ -389,3 +413,136 @@ def get_victim_parameters(sheet_name: str, frequency_ghz: float, **filters) -> l
             row[k] = parse_engineering_number(row.get(k))
         out.append(row)
     return out
+
+
+def row_time_percentage(row: dict) -> dict:
+    """The time percentage p (%) of ONE Appendix 7 table row (Table 7 / 8 / 9).
+
+    RR Appendix 7 gives every row its own p, with p = p0 / n, and Pr(p) and the prediction models
+    must use that SAME p. Returns {"p": float | None, "source": str, "note": str | None}:
+
+      * the "p (%)" cell when it is a positive number           -> source "p (%) column"
+      * else p0 / n when "p0 (%)" and "n" are present and > 0   -> source "p0 / n" (``note`` says so)
+      * else                                                     -> p None, source "missing"
+
+    Cells are read with parse_engineering_number(), like the other numeric columns, so raw workbook
+    rows and rows from get_victim_parameters() both work.
+    """
+    def _pos(key):
+        v = parse_engineering_number((row or {}).get(key))
+        return v if (v is not None and v == v and 0.0 < v < float("inf")) else None
+
+    p = _pos("p (%)")
+    if p is not None:
+        return {"p": p, "source": "p (%) column", "note": None}
+    p0, n = _pos("p0 (%)"), _pos("n")
+    if p0 is not None and n is not None:
+        return {"p": p0 / n, "source": "p0 / n",
+                "note": f"p (%) is blank in the table; p = p0 / n = {p0:g} / {n:g} = {p0 / n:g} %"}
+    return {"p": None, "source": "missing",
+            "note": "the table row gives no p (%), and no p0 (%) / n to derive it from"}
+
+
+def terrestrial_pt(row: dict, terrestrial_modulation: str = "WORST") -> dict:
+    """The terrestrial transmitter power Pt (dBW, in the reference bandwidth B) of one Table 8 row.
+
+    RR Appendix 7 Table 8 gives Pt (and E) separately for ANALOGUE (A) and DIGITAL (N)
+    TERRESTRIAL stations. That choice is a property of the interfering terrestrial system, not of
+    the earth station's own modulation (the row's "Modulation" column), so it is made here:
+
+      "A" / "N"  the terrestrial station is known to be analogue / digital: that column only.
+                 When the table gives no value for it the result has pt = None (no silent swap).
+      "WORST"    the terrestrial modulation is not known (the usual case when the coordination
+                 area is drawn): the LARGER of Pt-A / Pt-N - the largest Lb(p) and so the largest
+                 coordination distance. When only one of them is printed, that one.
+
+    Pt is NOT derived as E - Gx: the tables are not always consistent that way (e.g. 4.5-4.8 GHz
+    has a reduced E, see its Note 4). Pt is read from its own column.
+
+    Returns {"pt": float | None, "terrestrial_modulation": "A" | "N" | "A+N" | None,
+             "pt_a": ..., "pt_n": ..., "note": str | None}
+    """
+    pt_a = parse_engineering_number(row.get(PT_A_COLUMN))
+    pt_n = parse_engineering_number(row.get(PT_N_COLUMN))
+    mode = str(terrestrial_modulation or "WORST").strip().upper()
+    if mode not in TERRESTRIAL_MODULATIONS:
+        mode = "WORST"
+    res = {"pt": None, "terrestrial_modulation": None, "pt_a": pt_a, "pt_n": pt_n, "note": None}
+
+    if mode in ("A", "N"):
+        val = pt_a if mode == "A" else pt_n
+        if val is None:
+            res["note"] = (f"Table 8 gives no Pt for {'analogue' if mode == 'A' else 'digital'} "
+                           "terrestrial stations in this band")
+            return res
+        res.update(pt=val, terrestrial_modulation=mode)
+        return res
+
+    if pt_a is None and pt_n is None:
+        res["note"] = "Table 8 gives no terrestrial transmitter Pt for this band"
+        return res
+    if pt_a is None or pt_n is None:
+        only = "A" if pt_n is None else "N"
+        res.update(pt=pt_a if pt_n is None else pt_n, terrestrial_modulation=only,
+                   note=f"only Pt-{only} is given in Table 8 for this band")
+        return res
+    if pt_a == pt_n:
+        res.update(pt=pt_a, terrestrial_modulation="A+N")
+        return res
+    res.update(pt=max(pt_a, pt_n), terrestrial_modulation="A" if pt_a > pt_n else "N",
+               note=(f"Pt-A = {pt_a:g} dBW, Pt-N = {pt_n:g} dBW: the larger (worst case, "
+                     "terrestrial modulation unknown) is used"))
+    return res
+
+
+def table8_pr_p(row: dict, te_k) -> dict:
+    """Permissible interference power Pr(p) of a Table 8 row whose Pr(p) cell is blank.
+
+    RR Appendix 7 / Rec. ITU-R SF.1006 Eq. 4 (the same equation as Rec. ITU-R S.1430 Eq. 3 in
+    core.Pr_calculations):   Pr(p) = 10 log(k Te B) + NL + 10 log(10^(Ms/10) - 1) - W   [dBW].
+    B, NL, Ms and W come from the SAME table row; Te is the noise temperature of the earth
+    station itself (it is not in Table 8), so it must be passed in.
+
+    Returns {"pr": float | None, "note": str | None, "reason": str | None}. ``pr`` is None with a
+    ``reason`` when Te (or a table value) is missing - nothing is guessed.
+    """
+    te = None
+    try:
+        te = float(te_k) if te_k is not None else None
+    except (TypeError, ValueError):
+        te = None
+    if te is None or not (te == te) or te <= 0:
+        return {"pr": None, "note": None,
+                "reason": "Pr(p) is blank in Table 8 and the earth station's noise temperature "
+                          "Te is not known, so Pr(p) cannot be derived"}
+    b = parse_engineering_number(row.get("B (Hz)"))
+    nl = parse_engineering_number(row.get("NL (dB)"))
+    ms = parse_engineering_number(row.get("Ms (dB)"))
+    w = parse_engineering_number(row.get("W (dB)"))
+    missing = [n for n, v in (("B", b), ("NL", nl), ("Ms", ms), ("W", w)) if v is None]
+    if missing:
+        return {"pr": None, "note": None,
+                "reason": "Pr(p) is blank in Table 8 and the row has no " + ", ".join(missing)
+                          + " to derive it from"}
+    from core import Pr_calculations          # lazy: keeps this module's import light
+    try:
+        pr = Pr_calculations.pr_p(te, b, nl, ms, w)["Pr_p"]
+    except ValueError as ex:
+        return {"pr": None, "note": None, "reason": f"Pr(p) could not be derived: {ex}"}
+    return {"pr": pr, "reason": None,
+            "note": (f"Pr(p) = {pr:.2f} dBW derived (Table 8 leaves it blank): "
+                     f"10log(k*{te:g} K*{b:g} Hz) + NL {nl:g} + 10log(10^({ms:g}/10)-1) - W {w:g}")}
+
+
+def with_computed_pr(row: dict, te_k) -> dict:
+    """``row`` with a blank Table 8 Pr(p) filled in by table8_pr_p() (Te of the earth station).
+
+    Rows that already have a printed Pr(p) are returned unchanged. When it cannot be derived the
+    row is returned unchanged too (Pr(p) stays None). A derived value is flagged with
+    row["_pr_calc"] = the explanation, and row["_pr_reason"] holds why it could not be derived."""
+    if parse_engineering_number(row.get("Pr(p) (dBW)")) is not None:
+        return row
+    res = table8_pr_p(row, te_k)
+    if res["pr"] is None:
+        return {**row, "_pr_reason": res["reason"]}
+    return {**row, "Pr(p) (dBW)": res["pr"], "_pr_calc": res["note"]}

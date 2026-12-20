@@ -381,10 +381,40 @@ def phi_r_deg(d_over_lambda):
     raise ValueError("This pattern requires D/lambda >= 35 (got %.3f)" % d_over_lambda)
 
 
-def gain_at_phi(phi_val, d_over_lambda, gmax):
-    """Eq. 97: horizon antenna gain G(phi) (dBi) at off-axis angle phi_val (deg)."""
+# Far-side-lobe envelope used beyond phi_r. The main lobe and the first side lobe G1 are the same
+# for every pattern (RR Appendix 7 Annex 3, Eq. 97); only the envelope beyond phi_r differs.
+#   "ap7"  : RR Appendix 7 Annex 3 Eq. 97  ->  29 - 25 log(phi) up to 36 deg, then -10 dBi.
+#   "s580" : Rec. ITU-R S.580-6 envelope, which is the ITU antenna pattern APEREC015V01
+#            (AP30B / S.580-6 reference earth-station pattern); S.465 is used beyond 20 deg:
+#            29 - 25 log(phi) up to 20 deg, -3.5 dBi for 20-26.3 deg,
+#            32 - 25 log(phi) for 26.3-48 deg, -10 dBi beyond 48 deg.
+PATTERN_AP7 = "ap7"
+PATTERN_S580 = "s580"
+PATTERN_DEFAULT = PATTERN_S580
+PATTERN_LABELS = {
+    PATTERN_AP7: "RR Appendix 7 Annex 3, Eq. 97 (29 - 25 log \u03c6, floor -10 dBi from 36\u00b0)",
+    PATTERN_S580: "APEREC015V01 / ITU-R S.580-6 (32 - 25 log \u03c6 up to 48\u00b0, floor -10 dBi)",
+}
+
+
+def normalize_pattern(pattern):
+    """Return a valid pattern key (None / '' -> the default); raise ValueError otherwise."""
+    if pattern in (None, ""):
+        return PATTERN_DEFAULT
+    key = str(pattern).strip().lower()
+    if key not in PATTERN_LABELS:
+        raise ValueError("unknown antenna pattern %r (use one of %s)" % (pattern, sorted(PATTERN_LABELS)))
+    return key
+
+
+def gain_at_phi(phi_val, d_over_lambda, gmax, pattern=PATTERN_DEFAULT):
+    """Eq. 97: horizon antenna gain G(phi) (dBi) at off-axis angle phi_val (deg).
+
+    ``pattern`` selects the far-side-lobe envelope beyond phi_r (see PATTERN_LABELS). The default
+    "ap7" is exactly the previous behaviour."""
     if not (0 <= phi_val <= 180):
         raise ValueError("phi must be between 0 and 180 degrees")
+    pattern = normalize_pattern(pattern)
 
     g1 = g1_gain(d_over_lambda)
     phim = phi_m_deg(d_over_lambda, gmax, g1)
@@ -402,6 +432,19 @@ def gain_at_phi(phi_val, d_over_lambda, gmax):
     elif phi_val < phir:
         g = g1
         branch = "phi_m <= phi < phi_r (near side lobes, G1)"
+    elif pattern == PATTERN_S580:
+        if phi_val <= 20.0:
+            g = 29.0 - 25.0 * math.log10(phi_val)
+            branch = "S.580-6: phi_r <= phi <= 20 deg (29 - 25 log phi)"
+        elif phi_val <= 26.3:
+            g = -3.5
+            branch = "S.580-6: 20 < phi <= 26.3 deg (-3.5 dBi)"
+        elif phi_val < 48.0:
+            g = 32.0 - 25.0 * math.log10(phi_val)
+            branch = "S.580-6/S.465: 26.3 < phi < 48 deg (32 - 25 log phi)"
+        else:
+            g = -10.0
+            branch = "S.580-6/S.465: 48 <= phi <= 180 deg (-10 dBi)"
     elif phi_val < 36:
         g = 29.0 - 25.0 * math.log10(phi_val)
         branch = "phi_r <= phi < 36 deg"
@@ -410,6 +453,7 @@ def gain_at_phi(phi_val, d_over_lambda, gmax):
         branch = "36 <= phi <= 180 deg"
 
     return {
+        "pattern": pattern,
         "d_over_lambda": d_over_lambda,
         "g1": g1,
         "phi_m": phim,
@@ -435,16 +479,18 @@ def off_axis_angle_deg(azimuth, sat_az, sat_el, horizon_el):
     return math.degrees(math.acos(_clamp(val)))
 
 
-def get_gain_details_for_azimuth(azimuth, sat_az, sat_el, horizon_el, gmax, d_over_lambda):
+def get_gain_details_for_azimuth(azimuth, sat_az, sat_el, horizon_el, gmax, d_over_lambda,
+                                 pattern=PATTERN_DEFAULT):
     """Like get_gain_for_azimuth() but returns the Eq. 97 dict from gain_at_phi() (gain, branch,
     g1, phi_m, phi_r, ...) with the off-axis angle added as ``phi``."""
     phi_val = off_axis_angle_deg(azimuth, sat_az, sat_el, horizon_el)
-    out = gain_at_phi(phi_val, d_over_lambda, gmax)
+    out = gain_at_phi(phi_val, d_over_lambda, gmax, pattern)
     out["phi"] = phi_val
     return out
 
 
-def get_gain_for_azimuth(azimuth, sat_az, sat_el, horizon_el, gmax, d_over_lambda):
+def get_gain_for_azimuth(azimuth, sat_az, sat_el, horizon_el, gmax, d_over_lambda,
+                         pattern=PATTERN_DEFAULT):
     """Horizon antenna gain Gt(alpha) in dBi for ONE azimuth.
 
     Step A - off-axis angle phi from the satellite direction (sat_az, sat_el) to the horizon
@@ -459,7 +505,7 @@ def get_gain_for_azimuth(azimuth, sat_az, sat_el, horizon_el, gmax, d_over_lambd
     drops the gain to the -10 dBi floor purely through phi. Call it for all 0-360 degrees.
     """
     return float(get_gain_details_for_azimuth(
-        azimuth, sat_az, sat_el, horizon_el, gmax, d_over_lambda)["gain"])
+        azimuth, sat_az, sat_el, horizon_el, gmax, d_over_lambda, pattern)["gain"])
 
 
 def satellite_azimuth_elevation(zeta, delta, i=0.0, K=K_DEFAULT):
@@ -513,6 +559,9 @@ def main():
     gain.add_argument("--diameter", type=float, default=None, help="Antenna diameter D (m)")
     gain.add_argument("--d_over_lambda", type=float, default=None,
                        help="D/lambda directly (overrides wavelength/diameter if given)")
+    gain.add_argument("--pattern", default=PATTERN_DEFAULT, choices=sorted(PATTERN_LABELS),
+                       help="far-side-lobe envelope: ap7 = RR App.7 Annex 3 Eq. 97 (default), "
+                            "s580 = APEREC015V01 / S.580-6")
 
     args = parser.parse_args()
 
@@ -542,7 +591,7 @@ def main():
                     "Provide D/lambda directly, or both wavelength and diameter, "
                     "or first use 'Estimate D/lambda from Gmax'."
                 )
-            results = gain_at_phi(args.phi, dl, args.gmax)
+            results = gain_at_phi(args.phi, dl, args.gmax, args.pattern)
         else:
             raise ValueError(f"unknown mode: {args.mode}")
 

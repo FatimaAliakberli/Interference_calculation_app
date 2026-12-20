@@ -5,6 +5,9 @@ core/border_export.py - pure helpers for the border-analysis results (no UI, no 
 * ``dem_diagnostics(row)``                 -> dict    DEM coverage / highest point / knife edge of
                                                        one row, as display-ready values (or None)
 * ``rows_with_dem_diagnostics(rows, status_fn)``      the FAIL / diffraction-checked rows to list
+* ``affected_administrations(rows_by_label, fail_fn, status_fn)``
+                                                       the list of administrations (countries) whose
+                                                       border the coordination contour reaches
 
 A "row" is one element of ``FrequencyResults.border_rows`` as built by
 ``ui.right_pane._analyze_rows``.
@@ -16,7 +19,7 @@ import io
 from typing import Any, Callable, Dict, List, Optional
 
 CSV_COLUMNS = [
-    "azimuth_deg", "required_km", "border_km", "overlap", "Gt_dBi",
+    "azimuth_deg", "required_km", "border_km", "border_country", "overlap", "Gt_dBi",
     "IN_dB", "limit_dB", "margin_dB", "status", "mechanism", "L_path_dB",
     "diffraction_available", "diffraction_loss_dB", "adjusted_IN_dB", "adjusted_status",
     "diffraction_warning",
@@ -47,6 +50,7 @@ def border_row_to_record(row: Dict[str, Any], status_fn: Callable[[Dict[str, Any
         "azimuth_deg": row.get("azimuth_deg"),
         "required_km": row.get("required_km"),
         "border_km": row.get("border_km"),
+        "border_country": row.get("border_country"),
         "overlap": row.get("overlap"),
         "Gt_dBi": row.get("Gt_alpha_dBi"),
         "IN_dB": in_db,
@@ -123,4 +127,87 @@ def rows_with_dem_diagnostics(rows: List[Dict[str, Any]],
     for r in rows or []:
         if r.get("diffraction_result") and status_fn(r) in ("FAIL", "PASS (diffraction)"):
             out.append(r)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Affected administrations (the list RR Appendix 7 / No. 9.17 coordination is about)
+# ---------------------------------------------------------------------------
+UNKNOWN_ADMINISTRATION = "Unknown (country not identified)"
+
+
+def _fmt_az(v: float) -> str:
+    return f"{v:g}"
+
+
+def azimuth_ranges(azimuths: List[float], grid: List[float]) -> str:
+    """'40-55, 330-5' style text: azimuths that are neighbours on ``grid`` are merged into one
+    range (the grid wraps around 360 degrees)."""
+    grid = sorted({float(g) for g in grid} | {float(a) for a in azimuths})
+    index = {g: i for i, g in enumerate(grid)}
+    idx = sorted({index[float(a)] for a in azimuths})
+    if not idx:
+        return ""
+    runs: List[List[int]] = [[idx[0], idx[0]]]
+    for i in idx[1:]:
+        if i == runs[-1][1] + 1:
+            runs[-1][1] = i
+        else:
+            runs.append([i, i])
+    if len(runs) > 1 and runs[0][0] == 0 and runs[-1][1] == len(grid) - 1:
+        last = runs.pop()                       # wrap-around: join the last run to the first
+        runs[0][0] = last[0]
+    parts = []
+    for a, b in runs:
+        parts.append(_fmt_az(grid[a]) if a == b else f"{_fmt_az(grid[a])}-{_fmt_az(grid[b])}")
+    return ", ".join(parts)
+
+
+def affected_administrations(rows_by_label: List[Any],
+                             fail_fn: Callable[[Dict[str, Any]], str],
+                             status_fn: Callable[[Dict[str, Any]], str]) -> List[Dict[str, Any]]:
+    """One entry per administration (country) whose border the coordination contour reaches.
+
+    ``rows_by_label`` is ``[(frequency label, border rows), ...]``. A row counts when
+    ``fail_fn(row) == "FAIL"`` (the contour reaches the border and I/N is above the limit).
+    The terrain-diffraction recheck is informational: ``status_fn`` (which may turn a FAIL into
+    'PASS (diffraction)') is only used for the "still FAIL after the recheck" count, it never
+    removes an administration from the list.
+
+    Each entry: administration, azimuths (text), n_azimuths, nearest_border_km, worst_excess_db
+    (largest I/N minus limit), frequencies (labels where it fails), n_still_fail (azimuths that
+    still FAIL after the diffraction recheck). Sorted by number of azimuths (most first), the
+    unidentified-country entry last.
+    """
+    grid: set = set()
+    agg: Dict[str, Dict[str, Any]] = {}
+    for label, rows in rows_by_label:
+        for r in rows or []:
+            if r.get("azimuth_deg") is not None:
+                grid.add(float(r["azimuth_deg"]))
+        for r in rows or []:
+            if fail_fn(r) != "FAIL" or r.get("azimuth_deg") is None:
+                continue
+            name = (r.get("border_country") or "").strip() or UNKNOWN_ADMINISTRATION
+            a = agg.setdefault(name, {"az": set(), "still": set(), "km": None, "excess": None, "freqs": []})
+            az = float(r["azimuth_deg"])
+            a["az"].add(az)
+            if status_fn(r) == "FAIL":
+                a["still"].add(az)
+            km = r.get("border_km")
+            if km is not None and (a["km"] is None or km < a["km"]):
+                a["km"] = km
+            in_db = (r.get("in_result") or {}).get("IN_ratio_dB")
+            if in_db is not None and r.get("limit_db") is not None:
+                ex = in_db - r["limit_db"]
+                if a["excess"] is None or ex > a["excess"]:
+                    a["excess"] = ex
+            if label not in a["freqs"]:
+                a["freqs"].append(label)
+    out = [{"administration": name, "azimuths": azimuth_ranges(sorted(a["az"]), sorted(grid)),
+            "n_azimuths": len(a["az"]), "nearest_border_km": a["km"], "worst_excess_db": a["excess"],
+            "frequencies": list(a["freqs"]), "n_still_fail": len(a["still"])}
+           for name, a in agg.items()]
+    out.sort(key=lambda e: (e["administration"] == UNKNOWN_ADMINISTRATION, -e["n_azimuths"],
+                            e["administration"]))
     return out

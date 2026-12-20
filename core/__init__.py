@@ -1,5 +1,5 @@
 """
-core/ - calculation and data-access modules for the Link Budget Calculator.
+core/ - calculation and data-access modules for the Interference Calculator.
 
 Ported from the original Java Swing desktop tool's Python backend scripts
 (previously invoked via subprocess + stdout "key=value" parsing from
