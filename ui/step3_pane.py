@@ -33,13 +33,14 @@ from typing import Any, Callable, Dict, List, Optional
 
 from nicegui import ui
 
-from core import Pr_calculations, itu_import, tables_data, victim_modulation
+from core import Pr_calculations, itu_import, tables_data, time_percentage, victim_modulation
 from ui.left_pane import (
     _draft,
     _drafted_number,
     _f,
     _fmt,
     _readonly_field,
+    _result_number,
     _section_title,
     _status,
     _autofill_antenna_defaults,
@@ -72,11 +73,18 @@ def _num(value: Any) -> Optional[float]:
 
 
 def _row_values(table: str, row: Dict[str, Any]) -> Dict[str, Optional[float]]:
-    """Gr, Pr(p), Te and B of one table row (works on raw rows and on parsed rows).
+    """Gr, Pr(p), Te, B and the time percentage p of one table row (works on raw rows and on
+    parsed rows). p comes from the "p (%)" cell, or p0 / n when that is blank.
 
-    Tables 7/8 carry the earth-station gain in "Gx (dBi)". Table 9 has both "Gm" (on-axis) and
-    "Gr" (horizon): the horizon gain is the one that belongs in Lb(p), so Gr is preferred there.
-    The on-axis Gm is never used as a fallback.
+    In Tables 7 and 8 "Gx (dBi)" is the gain of the TERRESTRIAL station (the victim / interferer
+    that works with the earth station), NOT the earth-station gain; it is returned here under
+    the key "gr" because it is the terrestrial-station gain term of Lb(p). Table 9 has both
+    "Gm" (on-axis) and "Gr" (horizon): the horizon gain is the one that belongs in Lb(p), so Gr
+    is preferred there. The on-axis Gm is never used as a fallback.
+
+    The terrestrial transmitter power of Table 8 ("Pt-A (dBW)" / "Pt-N (dBW)", see
+    tables_data.terrestrial_pt) is not part of this result: Step 3 saves it with the row
+    (``_save_victim``) and Step 5 reads it for receiving-earth-station groups.
     """
     gx, gr_h = _num(row.get("Gx (dBi)")), _num(row.get("Gr (dBi)"))
     if table == "9":
@@ -88,6 +96,8 @@ def _row_values(table: str, row: Dict[str, Any]) -> Dict[str, Optional[float]]:
         "pr": _num(row.get("Pr(p) (dBW)")),
         "te": _num(row.get("Te (K)")),
         "b": _num(row.get("B (Hz)")),
+        # Time percentage of the SAME row (p = p0 / n): Pr(p) is valid for this p only.
+        "p": tables_data.row_time_percentage(row)["p"],
     }
 
 
@@ -130,15 +140,133 @@ def _remember_band(state: AppState, band: Optional[str], freq: Optional[float]) 
     state.victim_lookup.freq = freq
 
 
+_TERR_MOD_TEXT = {"A": "terrestrial analogue station, Pt-A", "N": "terrestrial digital station, Pt-N",
+                  "A+N": "terrestrial A and N stations (same Pt)"}
+
+
+def _update_terrestrial_pt(state: AppState) -> Optional[str]:
+    """(Re)derive ``wizard_results.pt_terr`` - the TERRESTRIAL transmitter's Pt of the Table 8 row
+    saved with the victim - from the row's Pt-A / Pt-N and the terrestrial-modulation policy
+    (``state.step3.terrestrial_modulation``). Does nothing unless the saved victim is a Table 8
+    row. Returns a note / warning about the choice (None when there is nothing to say)."""
+    wr = state.wizard_results
+    snap = wr.pt_terr_row
+    if wr.victim_table != "8" or not snap:
+        return None
+    info = tables_data.terrestrial_pt(snap, state.step3.terrestrial_modulation)
+    wr.lb_p = None  # derived: Step 4 recomputes it
+    if info["pt"] is None:
+        wr.pt_terr, wr.pt_terr_source = None, None
+        return (info["note"] or "Table 8 gives no terrestrial Pt for this band") + \
+            " - Pt of the terrestrial transmitter is missing; the earth station's own Pt is NOT used."
+    wr.pt_terr = info["pt"]
+    how = _TERR_MOD_TEXT.get(info["terrestrial_modulation"] or "", "")
+    wr.pt_terr_source = (f"(terrestrial transmitter, ITU Table 8, {snap.get('Frequency Band')}"
+                         + (f", {how}" if how else "") + ")")
+    return info["note"]
+
+
+def _sync_p_draft(state: AppState) -> None:
+    """Step 5's "p_percent" draft follows the p of the saved table row - unless the user typed a
+    different p there (draft ``p_user_override``)."""
+    p = state.wizard_results.victim_p
+    if p is not None and not state.get_draft("p_user_override"):
+        state.put_draft("p_percent", p)
+
+
+def _p_text(p: Optional[float]) -> str:
+    return "" if p is None else f"p = {p:g} %"
+
+
 def _save_victim(state: AppState, gr: float, pr: float, te: Optional[float],
-                 b: Optional[float], source: str, modulation: Optional[str] = None) -> None:
-    """Commit Gr / Pr(p) (+ Te, B for the I/N steps) to ``state.wizard_results``."""
+                 b: Optional[float], source: str, modulation: Optional[str] = None,
+                 table: Optional[str] = None, row: Optional[Dict[str, Any]] = None,
+                 p: Optional[float] = None, p_source: Optional[str] = None) -> Optional[str]:
+    """Commit Gr / Pr(p) (+ Te, B for the I/N steps) to ``state.wizard_results``.
+
+    The time percentage p of the SAME table row is saved with them (``wizard_results.victim_p``
+    and ``victim_p_source``): taken from ``p`` / ``p_source`` when given, else derived from ``row``
+    (p (%) cell, or p0 / n). Typed / calculated values (no row) have no p. Step 5's p field follows
+    it unless the user typed a different p (draft ``p_user_override``).
+
+    ``table`` ("7" / "8" / "9") and ``row`` are the ITU table row they came from (None for typed /
+    calculated values). For Table 8 - a RECEIVING earth station - the terrestrial transmitter's
+    Pt is saved with them, from the same row: it is the Pt of Lb(p) (Step 4, Step 5, Step 8).
+    Returns the note / warning about that Pt, if any."""
     wr = state.wizard_results
     wr.gr, wr.pr_p = gr, pr
     wr.final_te, wr.final_b = te, b
     wr.gr_pr_source = source
     wr.victim_modulation = modulation
+    wr.victim_table = table
+    if p is None and row is not None:
+        _pi = time_percentage.row_p_info(row, table, modulation)
+        p, p_source = _pi["p"], p_source or _pi["text"]
+    wr.victim_p, wr.victim_p_source = p, (p_source if p is not None else None)
+    _sync_p_draft(state)
+    wr.pt_terr = wr.pt_terr_source = wr.pt_terr_row = None
     wr.lb_p = None  # derived: Step 4 recomputes it
+    if table == "8" and row is not None:
+        wr.pt_terr_row = {k: row.get(k) for k in (tables_data.PT_A_COLUMN, tables_data.PT_N_COLUMN,
+                                                  tables_data.E_A_COLUMN, tables_data.E_N_COLUMN,
+                                                  "Frequency Band")}
+        return _update_terrestrial_pt(state)
+    return None
+
+
+def _notify_pt_note(note: Optional[str], state: AppState) -> None:
+    """Tell the user how the terrestrial Pt of a Table 8 row was chosen (or that it is missing)."""
+    wr = state.wizard_results
+    if wr.victim_table != "8":
+        return
+    if wr.pt_terr is None:
+        ui.notify("⚠ " + (note or "No terrestrial Pt for this Table 8 row."), type="warning",
+                  multi_line=True, timeout=0, close_button=True)
+        return
+    ui.notify(f"Terrestrial transmitter Pt = {wr.pt_terr:.2f} dBW (Table 8)."
+              + (f" {note}" if note else ""), type="info", multi_line=True, timeout=8000)
+
+
+def _pt_choice_exists(state: AppState) -> bool:
+    """True when the Table 8 rows at hand give different Pt-A / Pt-N, i.e. the terrestrial
+    modulation matters."""
+    cands = [r for r in (state.victim_lookup.rows or []) if str(r.get("Table") or "")[:1] == "8"]
+    if state.wizard_results.pt_terr_row:
+        cands.append(state.wizard_results.pt_terr_row)
+    for r in cands:
+        a, n = _num(r.get(tables_data.PT_A_COLUMN)), _num(r.get(tables_data.PT_N_COLUMN))
+        if a is not None and n is not None and a != n:
+            return True
+    return False
+
+
+def _terrestrial_modulation_chooser(state: AppState, on_change: Callable[[], None]) -> None:
+    """A / N / Worst-case toggle for the TERRESTRIAL station of Table 8 (receiving earth station).
+
+    Table 8 prints the terrestrial transmitter's Pt for analogue (A) and digital (N) terrestrial
+    stations. Which one interferes is a property of the terrestrial system, not of the earth
+    station's modulation, and it is normally unknown when the coordination area is drawn, so the
+    default is the worst case (the larger Pt = the largest coordination distance)."""
+    if not _pt_choice_exists(state):
+        return
+    ui.label("Table 8 gives different terrestrial transmitter powers Pt for ANALOGUE (A) and "
+             "DIGITAL (N) TERRESTRIAL stations (this is the terrestrial station's modulation, not "
+             "the earth station's). Choose the one that applies, or the worst case (the larger Pt, "
+             "i.e. the largest coordination distance).").classes("text-caption text-grey-7")
+
+    def _set(e) -> None:
+        state.step3.terrestrial_modulation = e.value
+        on_change()
+
+    ui.toggle({"A": "A (analogue)", "N": "N (digital)", "WORST": "Worst case"},
+              value=state.step3.terrestrial_modulation, on_change=_set).props("no-caps dense")
+    r = next((x for x in ([*(state.victim_lookup.rows or []), state.wizard_results.pt_terr_row or {}])
+              if _num(x.get(tables_data.PT_A_COLUMN)) is not None
+              and _num(x.get(tables_data.PT_N_COLUMN)) is not None
+              and _num(x.get(tables_data.PT_A_COLUMN)) != _num(x.get(tables_data.PT_N_COLUMN))), None)
+    if r is not None:
+        ui.label(f"Pt-A {_cell(_num(r.get(tables_data.PT_A_COLUMN)), '{:g}')} dBW · "
+                 f"Pt-N {_cell(_num(r.get(tables_data.PT_N_COLUMN)), '{:g}')} dBW").classes("text-caption")
 
 
 # ===========================================================================
@@ -216,6 +344,9 @@ def _apply_beam(state: AppState) -> bool:
     _seed_victim_calculators(state, beam, group)
     freq = float(group["freq_center_ghz"])
     state.itu_import.victim_beam_direction = direction
+    # The beam's own noise temperature: Table 8 leaves Pr(p) blank in many bands, and ITU derives
+    # it from the earth station's Te (SF.1006 Eq. 4) together with the row's B, NL, Ms and W.
+    te_k = _f(group.get("noise_t") or beam.get("noise_t")) or None
 
     rows, alias, label = [], None, None
     for a, lbl in _TABLES_BY_DIRECTION[direction]:
@@ -223,6 +354,8 @@ def _apply_beam(state: AppState) -> bool:
             rows = tables_data.get_victim_parameters(a, freq)
         except Exception:  # noqa: BLE001 - e.g. workbook missing
             rows = []
+        if a == "8":
+            rows = [tables_data.with_computed_pr(r, te_k) for r in rows]
         usable = [r for r in rows
                   if _row_values(a, r)["gr"] is not None and _row_values(a, r)["pr"] is not None]
         if usable:
@@ -252,13 +385,24 @@ def _apply_beam(state: AppState) -> bool:
     mod_txt = ""
     if mod:
         mod_txt = f", modulation {mod}" + (" (worst case)" if minfo["requested"] == "WORST" else "")
-    _save_victim(state, v["gr"], v["pr"], v["te"], v["b"],
-                 f"(ITU {label}, {band}{mod_txt}, beam {beam['label']}, {freq:.4f} GHz)", mod)
+    pr_calc = best.get("_pr_calc")
+    pt_note = _save_victim(state, v["gr"], v["pr"], v["te"], v["b"],
+                           f"(ITU {label}, {band}{mod_txt}, beam {beam['label']}, {freq:.4f} GHz"
+                           + (f", Pr(p) derived from Te = {te_k:g} K" if pr_calc else "") + ")",
+                           mod, table=alias, row=best)
     _remember_band(state, band, freq)
     ui.notify(f"✅ {beam['label']} @ {freq:.4f} GHz → {label}{mod_txt}: Gr = {v['gr']:.4f} dBi, "
-              f"Pr(p) = {v['pr']:.4f} dBW.", type="positive", multi_line=True)
+              f"Pr(p) = {v['pr']:.4f} dBW" + (f", {_p_text(v['p'])}" if v["p"] is not None else "")
+              + ".", type="positive", multi_line=True)
+    if v["p"] is None:
+        ui.notify("This table row gives no time percentage p: Step 5 keeps its own p "
+                  f"(default {time_percentage.DEFAULT_P_PERCENT:g} %) and shows a warning.",
+                  type="warning", multi_line=True, timeout=8000)
     if minfo.get("note"):
         ui.notify(minfo["note"], type="warning", multi_line=True, timeout=8000)
+    if pr_calc:
+        ui.notify(pr_calc, type="info", multi_line=True, timeout=8000)
+    _notify_pt_note(pt_note, state)
     if len(rows) > 1 and not mod:
         ui.notify(f"{len(rows)} rows match; the best one (GSO first) was used. Use “Auto-lookup” "
                   "to choose a different row.", type="info", multi_line=True, timeout=8000)
@@ -287,7 +431,8 @@ def _modulation_chooser(state: AppState, on_change: Callable[[], None]) -> None:
             continue
         v = _row_values(str(r.get("Table") or "8")[:1], r)
         ui.label(f"{m}: Gr {_cell(v['gr'])} dBi · Pr(p) {_cell(v['pr'])} dBW · "
-                 f"Te {_cell(v['te'], '{:g}')} K · B {_cell(v['b'], '{:g}')} Hz").classes("text-caption")
+                 f"Te {_cell(v['te'], '{:g}')} K · B {_cell(v['b'], '{:g}')} Hz · "
+                 f"p {_cell(v['p'], '{:g}')} %").classes("text-caption")
 
 
 def _itu_panel(state: AppState) -> None:
@@ -308,6 +453,7 @@ def _itu_panel(state: AppState) -> None:
         ii = state.itu_import
         ii.victim_beam_key, ii.victim_group_index, ii.victim_beam_direction = e.value, None, None
         state.wizard_results.gr = state.wizard_results.pr_p = None  # old beam's values are void
+        state.wizard_results.victim_p = state.wizard_results.victim_p_source = None
         _apply_beam(state)
         step3_form.refresh()
 
@@ -362,6 +508,7 @@ def _itu_panel(state: AppState) -> None:
     ui.label(" · ".join(bits)).classes("text-caption text-grey-7")
 
     _modulation_chooser(state, lambda: (_apply_beam(state), step3_form.refresh()))
+    _terrestrial_modulation_chooser(state, lambda: (_apply_beam(state), step3_form.refresh()))
 
     ui.button("Re-apply for this beam", icon="refresh",
               on_click=lambda: (_apply_beam(state), step3_form.refresh())).props("outline no-caps")
@@ -405,11 +552,25 @@ def _lookup_results(state: AppState) -> None:
             .props("dense outlined").classes("col")
 
     rows = _filter_rows(band_rows, orbit, mod)
+    # Table 8 leaves Pr(p) blank in many bands. ITU derives it from the earth station's Te and the
+    # row's B, NL, Ms, W (SF.1006 Eq. 4): done here when a Te is known (the Te field of the Pr(p)
+    # calculator, or the chosen beam's noise temperature). Never with an assumed default.
+    te_k = (_f(state.get_draft("prd_Te")) or None) if table == "8" else None
+    if table == "8":
+        rows = [tables_data.with_computed_pr(r, te_k) for r in rows]
     state.victim_lookup.rows = rows
     state.victim_lookup.freq = _band_center_ghz(band)
     if not rows:
         ui.label("No rows match these filters.").classes("text-warning")
         return
+    if table == "8" and any(r.get("_pr_calc") for r in rows):
+        ui.label(f"* Pr(p) derived from Te = {te_k:g} K (Table 8 leaves it blank): "
+                 "10log(k·Te·B) + NL + 10log(10^(Ms/10) − 1) − W with B, NL, Ms, W of the row.") \
+            .classes("text-caption text-grey-7")
+    elif table == "8" and any(r.get("_pr_reason") for r in rows):
+        ui.label("Some rows have a blank Pr(p) in Table 8. It is derived from the earth station's "
+                 "Te: enter Te in the Pr(p) calculator (or choose an imported beam), then pick the "
+                 "row again.").classes("text-caption text-warning")
 
     ui_rows = []
     for i, r in enumerate(rows):
@@ -421,9 +582,10 @@ def _lookup_results(state: AppState) -> None:
             "mod": str(r.get("Modulation") or "—"),
             "orbit": str(r.get("Orbit") or "—"),
             "gr": _cell(v["gr"]),
-            "pr": _cell(v["pr"]),
+            "pr": _cell(v["pr"]) + (" *" if r.get("_pr_calc") else ""),
             "te": _cell(v["te"], "{:g}"),
             "b": _cell(v["b"], "{:g}"),
+            "p": _cell(v["p"], "{:g}"),
         })
     columns = [
         {"name": "table", "label": "Table", "field": "table", "align": "left"},
@@ -434,6 +596,7 @@ def _lookup_results(state: AppState) -> None:
         {"name": "pr", "label": "Pr(p) (dBW)", "field": "pr", "align": "right"},
         {"name": "te", "label": "Te (K)", "field": "te", "align": "right"},
         {"name": "b", "label": "B (Hz)", "field": "b", "align": "right"},
+        {"name": "p", "label": "p (%)", "field": "p", "align": "right"},
     ]
 
     chosen: Dict[str, Optional[int]] = {"id": None}
@@ -458,17 +621,23 @@ def _lookup_results(state: AppState) -> None:
         v = _row_values(table, row)
         if v["gr"] is None or v["pr"] is None:
             missing = " and ".join(n for n, k in (("Gr", "gr"), ("Pr(p)", "pr")) if v[k] is None)
-            ui.notify(f"This row has no {missing} in the source table — choose another row, or use "
-                      "“Calculate from station specs”.", type="negative", multi_line=True)
+            ui.notify(f"This row has no {missing} in the source table"
+                      + (f" and it cannot be derived: {row.get('_pr_reason')}" if row.get("_pr_reason") else "")
+                      + " — choose another row, or use “Calculate from station specs”.",
+                      type="negative", multi_line=True)
             return
         freq = _band_center_ghz(band)
         toks = victim_modulation.mod_tokens(row.get("Modulation"))
         mod = next(iter(toks)) if len(toks) == 1 else None
-        _save_victim(state, v["gr"], v["pr"], v["te"], v["b"],
-                     f"(ITU Table {row.get('Table') or table}, {band}"
-                     + (f", modulation {mod}" if mod else "") + ")", mod)
+        pt_note = _save_victim(state, v["gr"], v["pr"], v["te"], v["b"],
+                               f"(ITU Table {row.get('Table') or table}, {band}"
+                               + (f", modulation {mod}" if mod else "")
+                               + (f", Pr(p) derived from Te = {te_k:g} K" if row.get("_pr_calc") else "")
+                               + ")", mod, table=table, row=row)
         _remember_band(state, band, freq)
-        ui.notify(f"Gr = {v['gr']:.4f} dBi, Pr(p) = {v['pr']:.4f} dBW saved.", type="positive")
+        ui.notify(f"Gr = {v['gr']:.4f} dBi, Pr(p) = {v['pr']:.4f} dBW"
+                  + (f", {_p_text(v['p'])}" if v["p"] is not None else "") + " saved.", type="positive")
+        _notify_pt_note(pt_note, state)
         step3_form.refresh()
 
     def use_worst() -> None:
@@ -480,14 +649,23 @@ def _lookup_results(state: AppState) -> None:
             return
         v = _row_values(table, row)
         mod = info["modulation"]
-        _save_victim(state, v["gr"], v["pr"], v["te"], v["b"],
-                     f"(ITU Table {row.get('Table') or table}, {band}"
-                     + (f", modulation {mod} (worst case)" if mod else "") + ")", mod)
+        pt_note = _save_victim(state, v["gr"], v["pr"], v["te"], v["b"],
+                               f"(ITU Table {row.get('Table') or table}, {band}"
+                               + (f", modulation {mod} (worst case)" if mod else "")
+                               + (f", Pr(p) derived from Te = {te_k:g} K" if row.get("_pr_calc") else "")
+                               + ")", mod, table=table, row=row)
         _remember_band(state, band, _band_center_ghz(band))
+        _notify_pt_note(pt_note, state)
         ui.notify(f"Worst case{f' ({mod})' if mod else ''}: Gr = {v['gr']:.4f} dBi, "
-                  f"Pr(p) = {v['pr']:.4f} dBW saved." + (f" {info['note']}" if info.get("note") else ""),
+                  f"Pr(p) = {v['pr']:.4f} dBW"
+                  + (f", {_p_text(v['p'])}" if v["p"] is not None else "") + " saved."
+                  + (f" {info['note']}" if info.get("note") else ""),
                   type="positive", multi_line=True)
         step3_form.refresh()
+
+    if table == "8":
+        _terrestrial_modulation_chooser(
+            state, lambda: (_update_terrestrial_pt(state), step3_form.refresh()))
 
     with ui.row().classes("q-gutter-sm"):
         ui.button("Use this row", icon="check", on_click=use_row).props("unelevated no-caps color=primary")
@@ -590,12 +768,23 @@ def open_pr_calculator(state: AppState,
             w_in = _drafted_number(state, "W — equivalence factor (dB)", "prd_W", 0.0).classes("col")
 
         thermal_lbl = ui.label().classes("text-caption text-grey-7")
-        pr_field = _readonly_field("Pr(p) =", "—")
+
+        def _pr_edited(v: Optional[float]) -> None:
+            """The user typed Pr(p): that value is what “Use this value” accepts."""
+            if v is None:
+                result["r"] = None
+                thermal_lbl.set_text("")
+            else:
+                result["r"] = {**(result["r"] or {}), "Pr_p": v}
+                thermal_lbl.set_text("Pr(p) entered manually.")
+
+        # Editable: shows the calculated Pr(p), the user may overwrite it.
+        pr_field = _result_number("Pr(p) (dBW) — calculated, editable", None, "dBW", on_edit=_pr_edited)
 
         def _invalidate(_e=None) -> None:
             """An input changed after the last calculation: that result is stale."""
             result["r"] = None
-            pr_field.set_value("—")
+            pr_field.set_silent(None)
             thermal_lbl.set_text("")
 
         def fill_defaults() -> None:
@@ -618,7 +807,7 @@ def open_pr_calculator(state: AppState,
                 ui.notify(f"Error: {ex}", type="negative", multi_line=True)
                 return
             result["r"] = r
-            pr_field.set_value(_fmt(r["Pr_p"], "dBW"))
+            pr_field.set_silent(r["Pr_p"])
             thermal_lbl.set_text(f"10·log₁₀(k·Te·B) = {r['thermal_noise_dBW']:.4f} dBW;  "
                                  f"10·log₁₀(10^(Ms/10) − 1) = {r['margin_term_dB']:.4f} dB")
             ui.notify(f"Pr(p) = {r['Pr_p']:.4f} dBW calculated.", type="positive")
@@ -674,8 +863,16 @@ def _calc_panel(state: AppState) -> None:
                   on_click=lambda: open_pr_calculator(state, accept_pr)) \
             .props("outline no-caps color=primary")
 
-    _readonly_field("Gr (calculated) =", _fmt(vl.gr_calculated, "dBi"))
-    _readonly_field("Pr(p) (calculated) =", _fmt(vl.pr_calculated, "dBW"))
+    def _gr_edited(v: Optional[float]) -> None:
+        vl.gr_calculated = v
+
+    def _pr_edited(v: Optional[float]) -> None:
+        vl.pr_calculated = v
+        wr.prd_result = v
+
+    # Editable: they show the calculated values, the user may overwrite them (or type them directly).
+    _result_number("Gr (dBi) — calculated, editable", vl.gr_calculated, "dBi", on_edit=_gr_edited)
+    _result_number("Pr(p) (dBW) — calculated, editable", vl.pr_calculated, "dBW", on_edit=_pr_edited)
 
     def use_calculated() -> None:
         missing = [n for n, v in (("Gr", vl.gr_calculated), ("Pr(p)", vl.pr_calculated)) if v is None]
@@ -724,7 +921,16 @@ def step3_form(state: AppState) -> None:
 
     ui.separator()
     if wr.gr is not None and wr.pr_p is not None:
-        _status(True, f"Gr = {wr.gr:.4f} dBi, Pr(p) = {wr.pr_p:.4f} dBW {wr.gr_pr_source or ''}".rstrip())
+        _status(True, f"Gr = {wr.gr:.4f} dBi, Pr(p) = {wr.pr_p:.4f} dBW"
+                      + (f", {_p_text(wr.victim_p)}" if wr.victim_p is not None else "")
+                      + f" {wr.gr_pr_source or ''}".rstrip())
+        if wr.victim_p is not None:
+            ui.label((wr.victim_p_source or _p_text(wr.victim_p)) + ". Step 5 uses this p (same table "
+                     "row as Pr(p)).").classes("text-caption text-grey-7")
+        else:
+            ui.label("p is not taken from an Appendix 7 table row (typed / calculated values, or the row "
+                     f"has no p): Step 5 uses its own p (default {time_percentage.DEFAULT_P_PERCENT:g} %) "
+                     "and shows a warning.").classes("text-caption text-warning")
         if wr.final_te is not None or wr.final_b is not None:
             ui.label(f"Te = {_cell(wr.final_te, '{:g}')} K, B = {_cell(wr.final_b, '{:g}')} Hz "
                      "(used by the I/N steps).").classes("text-caption text-grey-7")
@@ -740,19 +946,32 @@ def step3_form(state: AppState) -> None:
 def step4_form(state: AppState, on_cleared: Optional[Callable[[], None]] = None) -> None:
     """Lb(p) = Pt + Gt + Gr - Pr(p), plus "Clear all".
 
+    For a RECEIVING earth station (Table 8 victim) Pt is the power of the TERRESTRIAL transmitter
+    saved in Step 3 with the same Table 8 row as Gr (= the terrestrial station's gain Gx) and
+    Pr(p); the earth station's own Step 2 Pt is not used and is never substituted when the Table 8
+    value is missing.
+
     ``on_cleared`` is called after ``state.clear_all()`` so the caller can re-render. Without it
     the page is reloaded, which rebuilds every pane from the (now blank) AppState.
     """
     wr = state.wizard_results
+    pt_val, pt_src, pt_terrestrial = wr.lb_pt()
     ui.label("Lb(p) = Pt + Gt + Gr − Pr(p)").classes("text-subtitle1")
     ui.label("Minimum required basic transmission loss, from the terms of Steps 1-3.") \
         .classes("text-caption text-grey-7")
+    if pt_terrestrial:
+        ui.label("Receiving earth station (Table 8): Pt is the TERRESTRIAL transmitter's power and "
+                 "Gr is the TERRESTRIAL station's gain Gx, both from the Table 8 row chosen in "
+                 "Step 3. The earth station's own Pt (Step 2) is not used"
+                 + ("" if wr.pt is None else f" ({wr.pt:.2f} dBW ignored)") + ".") \
+            .classes("text-caption text-grey-7")
 
     terms = [  # (name, unit, value, source, step, sign)
-        ("Pt", "dBW", wr.pt, wr.pt_source, 2, "+"),
-        ("Gt", "dBi", wr.gt, wr.gt_source, 1, "+"),
-        ("Gr", "dBi", wr.gr, wr.gr_pr_source, 3, "+"),
-        ("Pr(p)", "dBW", wr.pr_p, wr.gr_pr_source, 3, "−"),
+        ("Pt (terrestrial transmitter)" if pt_terrestrial else "Pt", "dBW", pt_val, pt_src,
+         "3, Table 8" if pt_terrestrial else "2", "+"),
+        ("Gt", "dBi", wr.gt, wr.gt_source, "1", "+"),
+        ("Gr", "dBi", wr.gr, wr.gr_pr_source, "3", "+"),
+        ("Pr(p)", "dBW", wr.pr_p, wr.gr_pr_source, "3", "−"),
     ]
     missing = [f"{name} (Step {step})" for name, _u, v, _s, step, _sg in terms if v is None]
 
@@ -761,7 +980,7 @@ def step4_form(state: AppState, on_cleared: Optional[Callable[[], None]] = None)
         ui.label("Lb(p) can't be calculated yet. Still missing: " + ", ".join(missing) + ".") \
             .classes("text-warning")
     else:
-        lb_p = wr.pt + wr.gt + wr.gr - wr.pr_p
+        lb_p = pt_val + wr.gt + wr.gr - wr.pr_p
         wr.lb_p = lb_p
         with ui.card().classes("w-full"):
             ui.label("Lb(p)").classes("text-caption text-grey-7")
@@ -771,7 +990,7 @@ def step4_form(state: AppState, on_cleared: Optional[Callable[[], None]] = None)
                 with ui.row().classes("w-full no-wrap justify-between items-baseline"):
                     ui.label(f"{sign} {name} {source or ''}".rstrip()).classes("text-body2")
                     ui.label(f"{value:.4f} {unit}").classes("text-body2")
-            ui.label(f"= {wr.pt:.4f} + {wr.gt:.4f} + {wr.gr:.4f} − ({wr.pr_p:.4f}) = {lb_p:.4f} dB") \
+            ui.label(f"= {pt_val:.4f} + {wr.gt:.4f} + {wr.gr:.4f} − ({wr.pr_p:.4f}) = {lb_p:.4f} dB") \
                 .classes("text-caption text-grey-7")
 
     ui.separator()

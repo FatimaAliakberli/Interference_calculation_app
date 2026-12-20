@@ -18,8 +18,7 @@ How a map is built
    from ``AppState`` on the UI thread (``_snapshot``): that frequency's contour and its own
    border-analysis rows (``FrequencyResults.border_rows``).
 2. ``_build_map_file`` - which touches no NiceGUI or AppState objects - runs in a worker
-   thread via ``run.io_bound``. It follows the same recipe as the old
-   core/streamlit_map_component.py::render_coordination_map:
+   thread via ``run.io_bound``. It builds the map in this order:
        create_base_map  (includes the earth-station marker)
        -> add_country_borders          (optional)
        -> add_coordination_contour     (if a Step 5 contour exists)

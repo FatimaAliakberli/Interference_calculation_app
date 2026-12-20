@@ -1,5 +1,5 @@
 """
-Application state for the NiceGUI port of the Link Budget Calculator.
+Application state for the NiceGUI port of the Interference Calculator.
 
 Replaces every key the Streamlit app kept in ``st.session_state`` (the
 ``DEFAULTS`` dict in app.py plus the keys that were only ever written ad hoc,
@@ -93,7 +93,9 @@ def _reset_fields(obj: Any, only: Optional[Tuple[str, ...]] = None) -> None:
 
 # Project-file format. Bump PROJECT_FORMAT_VERSION if the saved layout ever changes
 # in a way old loaders could not read.
-PROJECT_FORMAT = "link-budget-calculator-project"
+PROJECT_FORMAT = "interference-calculator-project"
+# Projects saved before the rename carry the old format tag; they must still open.
+LEGACY_PROJECT_FORMATS = ("link-budget-calculator-project",)
 PROJECT_FORMAT_VERSION = 1
 
 
@@ -181,6 +183,32 @@ class WizardResults:
     # Which modulation row of the ITU table the saved Gr / Pr(p) / Te / B came from:
     # "A", "N" or None (the table row is not A/N specific, or the values were typed/calculated).
     victim_modulation: Optional[str] = None
+    # Time percentage p (%) of the SAME Appendix 7 table row as the saved Gr / Pr(p) / Te / B
+    # (p = p0 / n), with a readable source text. None when the values were typed / calculated, or
+    # in a project saved before p was tracked (old files load with p None). Step 5 takes its p
+    # from here unless the user typed a different one.
+    victim_p: Optional[float] = None
+    victim_p_source: Optional[str] = None
+    # Receiving earth station victims (ITU Table 8). Lb(p) = Pt + Gt + Gx - Pr(p) then needs the
+    # power of the TERRESTRIAL transmitter, which comes from the SAME Table 8 row as Gx (``gr``)
+    # and Pr(p): never the earth station's own Step 2 Pt. ``victim_table`` is the table of the
+    # saved Gr / Pr(p) ("7", "8", "9"; None when they were typed or calculated).
+    victim_table: Optional[str] = None
+    pt_terr: Optional[float] = None        # Table 8 terrestrial transmitter Pt (dBW, in B)
+    pt_terr_source: Optional[str] = None
+    # The Pt-A / Pt-N cells (and band) of the Table 8 row behind ``pt_terr``, so that a change of
+    # the terrestrial modulation policy re-derives ``pt_terr`` from the same row.
+    pt_terr_row: Optional[Dict[str, Any]] = None
+
+    def lb_pt(self) -> Tuple[Optional[float], Optional[str], bool]:
+        """(Pt, its source text, is_terrestrial) that belongs in Lb(p) = Pt + Gt + Gr - Pr(p).
+
+        For a Table 8 (receiving earth station) victim this is the terrestrial transmitter's Pt
+        from the Table 8 row, and it is None when that row has none: the earth station's own
+        Step 2 Pt is NEVER used instead. Otherwise it is the Step 2 Pt."""
+        if self.victim_table == "8":
+            return self.pt_terr, self.pt_terr_source, True
+        return self.pt, self.pt_source, False
 
     def reset(self) -> None:
         _reset_fields(self)
@@ -231,6 +259,11 @@ class Step3Selection:
     # A / N policy for victim rows that exist in both modulations: "A", "N" or "WORST"
     # (the row with the largest Gr - Pr(p), i.e. the largest Lb(p) / coordination distance).
     victim_modulation: str = "WORST"
+    # Modulation of the interfering TERRESTRIAL station for Table 8 (receiving earth station):
+    # picks Pt-A (analogue) or Pt-N (digital). "WORST" = the larger of the two (the terrestrial
+    # modulation is normally unknown when the coordination area is drawn). Not to be confused
+    # with ``victim_modulation`` above, which is the EARTH STATION's modulation.
+    terrestrial_modulation: str = "WORST"
 
     def reset(self) -> None:
         _reset_fields(self)
@@ -640,10 +673,10 @@ class AppState:
                 payload = json.load(fh)
 
         if not isinstance(payload, dict):
-            raise ValueError("Not a Link Budget Calculator project file.")
+            raise ValueError("Not a Interference Calculator project file.")
         if "state" in payload:
-            if payload.get("format") not in (None, PROJECT_FORMAT):
-                raise ValueError("Not a Link Budget Calculator project file.")
+            if payload.get("format") not in (None, PROJECT_FORMAT, *LEGACY_PROJECT_FORMATS):
+                raise ValueError("Not a Interference Calculator project file.")
             version = payload.get("version", 1)
             if not isinstance(version, int) or version > PROJECT_FORMAT_VERSION:
                 raise ValueError(
@@ -761,6 +794,9 @@ LEGACY_KEYS: Dict[str, Tuple[str, str]] = {
     "ptd_result": ("wizard_results", "ptd_result"), "prd_result": ("wizard_results", "prd_result"),
     "final_te": ("wizard_results", "final_te"), "final_b": ("wizard_results", "final_b"),
     "victim_modulation": ("wizard_results", "victim_modulation"),
+    "victim_table": ("wizard_results", "victim_table"),
+    "victim_p": ("wizard_results", "victim_p"), "victim_p_source": ("wizard_results", "victim_p_source"),
+    "pt_terr": ("wizard_results", "pt_terr"), "pt_terr_source": ("wizard_results", "pt_terr_source"),
     # step1
     "step1_es_lat": ("step1", "es_lat"), "step1_es_lon": ("step1", "es_lon"),
     "step1_sat_lon": ("step1", "sat_lon"),

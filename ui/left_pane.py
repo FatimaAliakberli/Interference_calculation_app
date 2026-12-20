@@ -36,8 +36,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from nicegui import run, ui
 
 from core import calculations, itu_import
+from core.coordination_profile import SECTOR_DRAFT_DEFAULTS
 from core.app_paths import get_resource_path
-from ui.state import AppState
+from ui.state import AppState, resolve_dem_path
 
 # pyproj is optional: only the "auto-calculate alpha / eps_h" button needs it.
 try:
@@ -85,6 +86,37 @@ def _readonly_field(label: str, value: str = "—") -> ui.input:
     return ui.input(label, value=value).props("readonly outlined dense").classes("w-full")
 
 
+def _result_number(label: str, value: Optional[float], unit: str = "",
+                   on_edit: Optional[Callable[[Optional[float]], None]] = None,
+                   fmt: str = "%.4f") -> ui.number:
+    """An EDITABLE box for a calculated result (phi, G(phi), Pt, Pr(p), Gr ...).
+
+    It shows the calculated value, and the user may overwrite it: ``on_edit(value)`` is called
+    with the typed number (None when the box is cleared) so the caller stores it where the
+    calculation reads it. Values set by the code through ``box.set_silent(v)`` do NOT call
+    ``on_edit`` (they are already stored by the calculation that produced them)."""
+    el = ui.number(label, value=value, format=fmt, suffix=unit or None, placeholder="—") \
+        .props("dense outlined stack-label").classes("w-full")
+    guard = {"prog": False}
+
+    def _changed(e) -> None:
+        if guard["prog"] or on_edit is None:
+            return
+        on_edit(None if e.value is None else float(e.value))
+
+    el.on_value_change(_changed)
+
+    def set_silent(v: Optional[float]) -> None:
+        guard["prog"] = True
+        try:
+            el.set_value(v)
+        finally:
+            guard["prog"] = False
+
+    el.set_silent = set_silent  # type: ignore[attr-defined]
+    return el
+
+
 def _section_title(text: str) -> None:
     ui.label(text).classes("text-subtitle2 text-weight-medium q-mt-sm")
 
@@ -103,16 +135,8 @@ async def _read_upload(e: Any) -> Tuple[str, bytes]:
 
 # ===========================================================================
 # Horizon helpers for the optional "auto-calculate alpha and eps_h" button
-# (ported unchanged from app.py; needs pyproj and the precomputed horizon grid DB)
+# (needs pyproj, rasterio and the DEM: the horizon is computed at the exact station, no database)
 # ===========================================================================
-def _find_horizon_db(db_override: Optional[str]) -> Tuple[Optional[str], List[str]]:
-    search_paths = [db_override] if (db_override and db_override.strip()) else [
-        get_resource_path("data_sources/horizon_grid.db"),
-        "horizon_grid.db",
-    ]
-    return next((p for p in search_paths if p and os.path.exists(p)), None), search_paths
-
-
 def _interp_eps_h(profile: Dict[int, Dict[str, float]], azimuth_increment: float, target_az: float):
     """Linearly interpolate the horizon elevation at ``target_az`` from a profile sampled every
     ``azimuth_increment`` degrees. Returns (eps_h, az_lo, az_hi, eps_lo, eps_hi)."""
@@ -131,9 +155,10 @@ def _interp_eps_h(profile: Dict[int, Dict[str, float]], azimuth_increment: float
 
 
 def _compute_azimuth_and_eps_h(own_lat: float, own_lon: float, other_lat: float,
-                               other_lon: float, db_override: Optional[str]) -> Dict[str, Any]:
-    """Great-circle azimuth own -> other (alpha) and the interpolated horizon elevation (eps_h)
-    at that azimuth from the horizon grid DB. Raises with a readable message on any problem."""
+                               other_lon: float, dem_path: Optional[str]) -> Dict[str, Any]:
+    """Great-circle azimuth own -> other (alpha) and the horizon elevation (eps_h) in exactly that
+    direction, computed at the station from the DEM (one radial, no database, no interpolation).
+    Raises with a readable message on any problem."""
     if _GEOD is None:
         raise ImportError(
             "pyproj is not installed, so the azimuth between the two stations cannot be "
@@ -142,24 +167,26 @@ def _compute_azimuth_and_eps_h(own_lat: float, own_lon: float, other_lat: float,
     fwd_az, _back, _dist = _GEOD.inv(own_lon, own_lat, other_lon, other_lat)
     alpha_deg = fwd_az % 360.0
 
-    db_path, searched = _find_horizon_db(db_override)
-    if db_path is None:
+    if not dem_path or not os.path.isfile(dem_path):
         raise RuntimeError(
-            "horizon_grid.db not found (checked: " + ", ".join(searched) + "). "
-            f"Azimuth α was computed ({alpha_deg:.4f}°) but εh could not be looked up "
-            "automatically — build/locate the grid DB, or enter εh manually."
+            f"DEM file not found ({dem_path}). Azimuth α was computed ({alpha_deg:.4f}°) but εh "
+            "could not be calculated automatically — choose a DEM in Step 8 (or set LBC_DEM_PATH), "
+            "or enter εh manually."
         )
 
-    from core.query_horizon import query_location  # lazy: only needed here
+    from core.horizon_core import compute_horizon_toward  # lazy: pulls in rasterio / pyproj
 
-    record = query_location(db_path, own_lat, own_lon)
-    eps_h_deg, az_lo, az_hi, eps_lo, eps_hi = _interp_eps_h(
-        record["profile"], record["azimuth_increment"], alpha_deg)
+    h = compute_horizon_toward(dem_path, own_lat, own_lon, alpha_deg,
+                               max_distance_km=100.0, step_km=0.5)
+    if h["elevation_angle"] is None:
+        raise RuntimeError(
+            f"The DEM has no data along the azimuth α = {alpha_deg:.4f}° from the station. "
+            "Enter εh manually."
+        )
     return {
-        "alpha_deg": alpha_deg, "eps_h_deg": eps_h_deg,
-        "grid_lat": record["lat"], "grid_lon": record["lon"], "offset_km": record["offset_km"],
-        "azimuth_increment": record["azimuth_increment"],
-        "az_lo": az_lo, "az_hi": az_hi, "eps_lo": eps_lo, "eps_hi": eps_hi,
+        "alpha_deg": alpha_deg, "eps_h_deg": h["elevation_angle"],
+        "horizon_distance_km": h["distance_km"], "station_alt": h["station_alt"],
+        "max_distance_km": h["max_distance_km"], "step_km": h["step_km"],
     }
 
 
@@ -241,6 +268,12 @@ def import_station(state: AppState, station: Dict[str, Any],
         f"coordinates {station['lat']:.4f}°{'N' if station['lat'] >= 0 else 'S'}, "
         f"{station['lon']:.4f}°{'E' if station['lon'] >= 0 else 'W'} (→ Gt calculator and Step 5)")
 
+    # --- sector widgets of the Gt calculator back to their defaults (checkbox OFF) ---
+    # An imported sector only fills the overlay / diagnostics. The "operating sector" Gt model is
+    # a what-if the user must tick explicitly; it must never carry over from a previous station.
+    for _k, _v in SECTOR_DRAFT_DEFAULTS.items():
+        state.put_draft(_k, _v)
+
     # --- e_stn.azm_fr / azm_to -> operating azimuth sector (Step 5 overlay; display only) ---
     # Always assigned (None when absent) so a previous station's sector never lingers.
     s5 = state.step5_inputs
@@ -311,7 +344,8 @@ def import_station(state: AppState, station: Dict[str, Any],
         bits.append(f"antenna diameter {d_tx:.4f} m (→ Gt calculator)")
 
     # --- grp -> Tx frequency + max power (Step 2), Rx frequency (Step 3 victim) ---
-    all_freqs = itu_import.extract_all_frequencies(station["ntc_id"], tables.get("grp"), e_ant)
+    all_freqs = itu_import.extract_all_frequencies(station["ntc_id"], tables.get("grp"), e_ant,
+                                                     tables.get("emiss"))
     by_dir = itu_import.classify_frequencies_by_direction(all_freqs)
     state.itu_import.freqs = {"label": station["label"], **by_dir}
     # Keep EVERY frequency group (Tx, Rx and unassigned) for multi-frequency analysis.
@@ -330,10 +364,13 @@ def import_station(state: AppState, station: Dict[str, Any],
 
     if tx is not None:
         grp_info = {"freq_ghz": tx["freq_center_ghz"], "pwr_max_dbw": tx["pwr_max_dbw"],
+                    "pwr_dens_dbw_hz": tx.get("pwr_dens_dbw_hz"),
+                    "pep_max_dbw": tx.get("pep_max_dbw"),
                     "match_count": len(by_dir["transmit"]),
                     "dir_note": f" (Tx/E, {dir_txt.get(tx['direction_source'], '')})"}
     else:  # no transmit group identifiable - legacy behaviour (first grp row)
-        grp_info = itu_import.extract_group_data(station["ntc_id"], tables.get("grp"))
+        grp_info = itu_import.extract_group_data(station["ntc_id"], tables.get("grp"),
+                                                   emiss_df=tables.get("emiss"))
 
     if grp_info:
         state.put_draft("freq_ghz", grp_info["freq_ghz"])  # Step 5's Frequency field
@@ -342,18 +379,59 @@ def import_station(state: AppState, station: Dict[str, Any],
             freq_bit += f" [{grp_info['match_count']} matching 'grp' rows — used the first]"
         bits.append(freq_bit)
         if tx is not None and tx.get("bandwidth_hz"):
-            bits.append(f"occupied bandwidth {_fmt_bw(tx['bandwidth_hz'])} "
-                        "(grp freq_max - freq_min span)")
+            bits.append(f"bandwidth {_fmt_bw(tx['bandwidth_hz'])} "
+                        f"({_bw_source_text(tx.get('bandwidth_source'))})")
+        dens = grp_info.get("pwr_dens_dbw_hz")
+        if tx is not None and dens is not None:
+            bits.append(f"max power density {dens:.2f} dBW/Hz "
+                        f"({tx.get('pwr_dens_source') or 'emiss'}.pwr_ds_max; Step 5 derives "
+                        "Pt = density + 10·log10(B victim))")
         if grp_info["pwr_max_dbw"] is not None:
             pwr = grp_info["pwr_max_dbw"]
             wr.pt = pwr
-            wr.pt_source = "(imported from ITU SNS database, grp.pwr_max)"
+            wr.pt_source = ("(provisional: grp.pwr_max = TOTAL power; Step 5 uses density + 10·log10(B) "
+                            "once the victim B is known)" if dens is not None
+                            else "(imported from ITU SNS database, grp.pwr_max)")
             state.put_draft("s2_manual", pwr)
-            bits.append(f"max transmit power {pwr:.4f} dBW (→ Pt)")
+            bits.append(f"max total transmit power {pwr:.4f} dBW (grp.pwr_max → Pt)"
+                        + ("; replaced in Step 5 by the power-density value" if dens is not None else ""))
+            if dens is not None:
+                notes.append(("warning",
+                              f"Pt is only provisional: grp.pwr_max ({pwr:.2f} dBW) is the TOTAL power. "
+                              f"Step 5 derives the Appendix 7 Pt = {dens:.2f} dBW/Hz + 10·log10(B) only once "
+                              "the victim reference bandwidth B is known - choose the victim (Table 7 row) "
+                              "in Step 3. Until then Pt can be tens of dB too high and the contour far too large."))
+        elif tx is not None and dens is not None and tx.get("bandwidth_hz"):
+            # Provisional Step 2 value only (the victim B is not known yet at import time):
+            # density + 10*log10(group bandwidth). Step 5 recomputes it with B victim.
+            pwr = itu_import.pt_from_power_density(dens, tx["bandwidth_hz"])
+            wr.pt = pwr
+            wr.pt_source = ("(provisional: emiss.pwr_ds_max + 10·log10(group bandwidth); "
+                            "Step 5 uses B victim)")
+            state.put_draft("s2_manual", pwr)
+            bits.append(f"provisional Pt {pwr:.4f} dBW from the power density (Step 5 recomputes it "
+                        "with the victim reference bandwidth)")
         else:
-            notes.append(("info", "No usable 'pwr_max' in 'grp' for this station — Pt was not auto-filled."))
+            notes.append(("info", "No usable 'pwr_max' in 'grp' and no power density in 'emiss' for this "
+                                  "station — Pt was not auto-filled."))
     else:
         notes.append(("info", "No matching frequency/power data in 'grp' for this station."))
+
+    _failed = getattr(tables, "failed", None) or {}
+    if "emiss" in _failed:
+        notes.append(("warning", f"The 'emiss' table exists in this file but could not be read "
+                                 f"({_failed['emiss']}). The maximum power density (emiss.pwr_ds_max) is "
+                                 "unavailable, so Pt falls back to the TOTAL power grp.pwr_max - check the "
+                                 "application log for the parser error."))
+    elif tables.get("emiss") is not None and tx is not None and tx.get("pwr_dens_dbw_hz") is None:
+        notes.append(("warning", "The 'emiss' table was read but holds no pwr_ds_max for the transmit "
+                                 f"group (grp_id {tx.get('grp_id')}): Pt falls back to the total power "
+                                 "grp.pwr_max."))
+    if tables.get("emiss") is None and "emiss" not in _failed:
+        notes.append(("warning", "No 'emiss' table in this file: the maximum power density "
+                                 "(emiss.pwr_ds_max) is unavailable, so Pt falls back to the total power "
+                                 "grp.pwr_max (+ the Bi/Bv bandwidth rule) instead of Appendix 7's "
+                                 "density + 10·log10(B)."))
 
     beams = itu_import.list_beams(all_freqs)
     if beams:
@@ -380,6 +458,15 @@ def import_station(state: AppState, station: Dict[str, Any],
                       "ahead, but please confirm manually."))
 
     return True, f"Imported {station['label']}: " + "; ".join(bits) + ".", notes
+
+
+def _bw_source_text(source: Optional[str]) -> str:
+    """Where a group's bandwidth came from (itu_import.extract_all_frequencies 'bandwidth_source')."""
+    if source == "grp_bandwidth":
+        return "from the filing's own grp bandwidth column"
+    if source == "freq_span":
+        return "from the FULL grp frequency span freq_max - freq_min (no bandwidth column in the filing)"
+    return "no bandwidth available"
 
 
 def _fmt_bw(bw_hz: Optional[float]) -> str:
@@ -434,8 +521,8 @@ def build_itu_import(state: AppState, on_imported: Optional[Callable[[], None]] 
             return
 
         tables = itu.mdb_tables or {}
-        found = [t for t in ("geo", "non_geo", "grp", "e_ant") if tables.get(t) is not None]
-        missing = [t for t in ("geo", "non_geo", "grp", "e_ant") if tables.get(t) is None]
+        found = [t for t in ("geo", "non_geo", "grp", "e_ant", "emiss") if tables.get(t) is not None]
+        missing = [t for t in ("geo", "non_geo", "grp", "e_ant", "emiss") if tables.get(t) is None]
         if found:
             ui.label(f"Optional tables found: {', '.join(found)}.").classes("text-caption text-grey-7")
         if missing:
@@ -444,22 +531,29 @@ def build_itu_import(state: AppState, on_imported: Optional[Callable[[], None]] 
         if itu.last_import_msg:
             ui.label(itu.last_import_msg).classes("text-positive")
         if itu.all_frequencies:
-                ui.label("Imported frequency groups (occupied bandwidth = grp freq_max - "
-                    "freq_min span; “—” = no span, no bandwidth correction):"
+                ui.label("Imported frequency groups (bandwidth = the filing's own grp bandwidth "
+                    "column when present, otherwise the FULL freq_max - freq_min span; see the "
+                    "“BW source” column; “—” = neither available, no bandwidth correction). "
+                    "Pwr max = grp.pwr_max (total dBW); PSD = emiss.pwr_ds_max (dBW/Hz)."
                     ).classes("text-caption text-grey-7")
                 ui.table(
                     columns=[
                         {"name": "f", "label": "Centre (GHz)", "field": "f", "align": "right"},
                         {"name": "d", "label": "Dir", "field": "d", "align": "center"},
                         {"name": "span", "label": "Span (MHz)", "field": "span", "align": "right"},
-                        {"name": "bw", "label": "Occupied BW", "field": "bw", "align": "right"},
+                        {"name": "bw", "label": "Bandwidth", "field": "bw", "align": "right"},
+                        {"name": "bws", "label": "BW source", "field": "bws", "align": "left"},
                         {"name": "pt", "label": "Pwr max (dBW)", "field": "pt", "align": "right"},
+                        {"name": "psd", "label": "Max PSD (dBW/Hz)", "field": "psd", "align": "right"},
                     ],
                     rows=[{"i": i, "f": f"{g['freq_center_ghz']:.4f}",
                         "d": {"E": "Tx", "R": "Rx"}.get(g.get("direction"), "?"),
                         "span": f"{g['freq_max_mhz'] - g['freq_min_mhz']:g}",
                         "bw": _fmt_bw(g.get("bandwidth_hz")),
-                        "pt": "—" if g.get("pwr_max_dbw") is None else f"{g['pwr_max_dbw']:.2f}"}
+                        "bws": {"grp_bandwidth": "grp bandwidth column",
+                                "freq_span": "full freq span"}.get(g.get("bandwidth_source"), "—"),
+                        "pt": "—" if g.get("pwr_max_dbw") is None else f"{g['pwr_max_dbw']:.2f}",
+                        "psd": "—" if g.get("pwr_dens_dbw_hz") is None else f"{g['pwr_dens_dbw_hz']:.2f}"}
                         for i, g in enumerate(itu.all_frequencies)],
                     row_key="i",
                 ).props("dense flat bordered").classes("w-full")
@@ -524,6 +618,8 @@ def build_itu_import(state: AppState, on_imported: Optional[Callable[[], None]] 
             ui.notify("Could not read the database file.", type="negative")
         else:
             ui.notify(f"Found {len(itu.stations or [])} earth station(s) in {name}.", type="positive")
+            for _w in (getattr(itu.mdb_tables, "warnings", None) or []):
+                ui.notify(_w, type="warning", close_button=True, timeout=0, multi_line=True)
         station_picker.refresh()
 
     with ui.expansion("Import from ITU filing database (.mdb)", icon="upload_file",
@@ -663,11 +759,8 @@ def open_gain_calculator(state: AppState, ns: str,
 
         # ---- alpha / eps_h --------------------------------------------------------------
         _section_title("α (azimuth) and εh (horizon elevation)")
-        ui.label("Auto-calculated from the coordinates above (needs pyproj and the horizon grid DB), "
+        ui.label("Auto-calculated from the coordinates above (needs pyproj and the DEM chosen in Step 8), "
                  "or enter them manually.").classes("text-caption text-grey-7")
-        db_in = ui.input("Grid DB path override (optional — blank = auto-search)",
-                         value=_draft(state, f"{ns}_db_override", "")).props("dense outlined").classes("w-full")
-        db_in.on_value_change(lambda e: state.put_draft(f"{ns}_db_override", e.value))
 
         with ui.row().classes("w-full no-wrap q-gutter-sm"):
             alpha_in = _drafted_number(state, "Azimuth α (deg)", f"{ns}_alpha").classes("col")
@@ -676,15 +769,23 @@ def open_gain_calculator(state: AppState, ns: str,
 
         def _show_diag() -> None:
             d = s1.gain_get(ns, "auto_diag")
-            diag_lbl.set_text(
-                "" if not d else
-                f"Nearest grid point: {d['grid_lat']:.5f}, {d['grid_lon']:.5f}. εh interpolated from "
-                f"εh({d['az_lo']}°)={d['eps_lo']:.4f}° and εh({d['az_hi']}°)={d['eps_hi']:.4f}°.")
+            if not d:
+                diag_lbl.set_text("")
+            elif "grid_lat" in d:       # result saved by a version that used the precomputed grid DB
+                diag_lbl.set_text(
+                    f"Nearest grid point: {d['grid_lat']:.5f}, {d['grid_lon']:.5f}. εh interpolated from "
+                    f"εh({d['az_lo']}°)={d['eps_lo']:.4f}° and εh({d['az_hi']}°)={d['eps_hi']:.4f}°.")
+            else:
+                diag_lbl.set_text(
+                    f"εh computed from the DEM at the station (altitude {d['station_alt']:.1f} m) "
+                    f"in the direction α: highest terrain at {d['horizon_distance_km']:.1f} km "
+                    f"(radius {d['max_distance_km']:g} km, step {d['step_km']:g} km).")
 
-        def auto_az() -> None:
+        async def auto_az() -> None:
+            dem_path = resolve_dem_path(state.border.dem_path)
             try:
-                r = _compute_azimuth_and_eps_h(_f(zeta_in.value), _f(lon_in.value), 0.0,
-                                               _f(sat_in.value), db_in.value)
+                r = await run.io_bound(_compute_azimuth_and_eps_h, _f(zeta_in.value), _f(lon_in.value),
+                                       0.0, _f(sat_in.value), dem_path)   # DEM reads: keep UI alive
             except Exception as ex:  # noqa: BLE001
                 s1.gain_set(ns, "auto_diag", None)
                 _show_diag()
@@ -694,13 +795,15 @@ def open_gain_calculator(state: AppState, ns: str,
             s1.gain_set(ns, "auto_diag", r)
             _show_diag()
             ui.notify(f"α = {r['alpha_deg']:.4f}°, εh = {r['eps_h_deg']:.4f}° "
-                      f"(nearest grid point {r['offset_km']:.2f} km away).", type="positive")
+                      f"(from the DEM at the station).", type="positive")
 
         ui.button("Auto-calculate α and εh from coordinates", icon="my_location", on_click=auto_az) \
             .props("unelevated no-caps color=primary")
         _show_diag()
 
-        phi_field = _readonly_field("φ =", _fmt(s1.gain_get(ns, "phi"), "°"))
+        # Editable: shows the calculated φ, the user may overwrite it; Calculate G(φ) reads this value.
+        phi_field = _result_number("φ (°) — calculated, editable", s1.gain_get(ns, "phi"), "°",
+                                   on_edit=lambda v: s1.gain_set(ns, "phi", v))
 
         def calc_phi() -> None:
             try:
@@ -710,11 +813,11 @@ def open_gain_calculator(state: AppState, ns: str,
                     _f(alpha_in.value), _f(eps_in.value), _f(ismax_in.value), _f(step_in.value, 1.0))
             except Exception as ex:  # noqa: BLE001
                 s1.gain_set(ns, "phi", None)
-                phi_field.set_value("—")
+                phi_field.set_silent(None)
                 ui.notify(f"Error: {ex}", type="negative", multi_line=True)
                 return
             s1.gain_set(ns, "phi", phi_val)
-            phi_field.set_value(_fmt(phi_val, "°"))
+            phi_field.set_silent(phi_val)
             ui.notify(f"φ = {phi_val:.4f}° calculated ({note}). Now compute G(φ) below.", type="positive")
 
         ui.button("Calculate φ", on_click=calc_phi).props("outline no-caps")
@@ -763,8 +866,23 @@ def open_gain_calculator(state: AppState, ns: str,
                 ui.notify(f"Gmax not known — D/λ = {dl:.4f} from the standard "
                           f"{calculations.D_FALLBACK_M:.1f} m diameter fallback.", type="info")
 
-        gain_field = _readonly_field("G(φ) =", _fmt(s1.gain_get(ns, "gain"), "dBi"))
+        # Far-side-lobe envelope beyond phi_r. Default = RR App. 7 Annex 3 Eq. 97 (unchanged
+        # behaviour); "APEREC015V01 / S.580-6" matches filings that declare that ITU pattern (e.g.
+        # the GIBC / BRSIM Appendix 7 calculation: 32 - 25 log phi up to 48 deg).
+        
+        def _gain_edited(v: Optional[float]) -> None:
+            """The user typed G(φ): that value is what “Use this value” saves."""
+            s1.gain_set(ns, "gain", v)
+            s1.gain_set(ns, "gain_manual", v is not None)
+            s1.gain_set(ns, "gain_branch", "G(φ) entered manually" if v is not None else None)
+            branch_lbl.set_text("Branch: G(φ) entered manually" if v is not None else "")
+
+        # Editable: shows the calculated G(φ), the user may overwrite it.
+        gain_field = _result_number("G(φ) (dBi) — calculated, editable", s1.gain_get(ns, "gain"), "dBi",
+                                    on_edit=_gain_edited)
         branch_lbl = ui.label(s1.gain_get(ns, "gain_branch") or "").classes("text-caption text-grey-7")
+
+        
 
         def calc_gain() -> None:
             phi_val = s1.gain_get(ns, "phi")
@@ -786,19 +904,22 @@ def open_gain_calculator(state: AppState, ns: str,
                     dl = r["d_over_lambda"]
                     s1.gain_set(ns, "dl_source", r)
                 gmax_eff = gmax if gmax > 0 else calculations.gmax_from_d_over_lambda(dl)
-                res = calculations.gain_at_phi(phi_val, dl, gmax_eff)
+                res = calculations.gain_at_phi(phi_val, dl, gmax_eff, calculations.PATTERN_S580)
             except Exception as ex:  # noqa: BLE001
                 s1.gain_set(ns, "gain", None)
+                s1.gain_set(ns, "gain_manual", False)
                 s1.gain_set(ns, "dl_used", None)
-                gain_field.set_value("—")
+                gain_field.set_silent(None)
                 branch_lbl.set_text("")
                 ui.notify(f"Error: {ex}", type="negative", multi_line=True)
                 return
             s1.gain_set(ns, "gmax_used", gmax_eff)  # so "Use this value" saves the Gmax actually used
             s1.gain_set(ns, "gain", res["gain"])
+            s1.gain_set(ns, "gain_manual", False)
             s1.gain_set(ns, "gain_branch", res["branch"])
+            s1.gain_set(ns, "pattern", res["pattern"])
             s1.gain_set(ns, "dl_used", dl)
-            gain_field.set_value(_fmt(res["gain"], "dBi"))
+            gain_field.set_silent(res["gain"])
             branch_lbl.set_text(f"Branch: {res['branch']}")
             ui.notify(f"G(φ) = {res['gain']:.4f} dBi calculated.", type="positive")
 
@@ -808,17 +929,21 @@ def open_gain_calculator(state: AppState, ns: str,
 
         ui.separator()
 
-        # ---- operating sector (Gt only): Gt(alpha) per azimuth from the sector the dish can reach ----
-        sec_on = sec_fr = sec_to = sec_emin = sec_emax = None
+        # ---- operating sector (Gt only): optional what-if, OFF by default ----
+        sec_on = sec_free = sec_fr = sec_to = sec_emin = sec_emax = None
         if ns == "gw_Gt":
-            _section_title("Operating sector (optional)")
-            ui.label("Tick this when the antenna can point anywhere in an azimuth sector (not at one "
-                     "fixed satellite): Gt = Gmax inside the sector and falls off (Eq. 97) outside it. "
-                     "Then Step 5 and Step 9 use this per-azimuth Gt; φ above is not needed."
+            _section_title("Operating sector (optional what-if)")
+            ui.label("Default (box unticked): Gt(α) follows the filed satellite pointing (Eq. 84-97). This is "
+                     "the ITU method the BR GIBC uses, so it is the one to compare with GIBC and to file. "
+                     "Tick the box for a what-if analysis: the dish is then assumed to point only along the "
+                     "geostationary arc inside the sector (within the elevation limits), and Gt(α) is the "
+                     "gain towards the arc point closest to each horizon direction. GIBC uses the filed "
+                     "pointing, so this result is not comparable with GIBC and not for filing. "
+                     "Step 5 and Step 9 use this per-azimuth Gt; φ above is not needed."
                      ).classes("text-caption text-grey-7")
             _s5 = state.step5_inputs
             sec_on = ui.checkbox("Use operating sector for Gt(α)",
-                                 value=bool(_draft(state, f"{ns}_sector_on", False)),
+                                 value=bool(_draft(state, f"{ns}_sector_on", SECTOR_DRAFT_DEFAULTS["gw_Gt_sector_on"])),
                                  on_change=lambda e: state.put_draft(f"{ns}_sector_on", bool(e.value)))
             with ui.row().classes("w-full no-wrap q-gutter-sm") as sec_row:
                 sec_fr = _drafted_number(state, "Sector from azimuth (deg, clockwise)", f"{ns}_sec_fr",
@@ -828,6 +953,14 @@ def open_gain_calculator(state: AppState, ns: str,
                 sec_emin = _drafted_number(state, "Min elevation (deg)", f"{ns}_sec_emin", 0.0).classes("col")
                 sec_emax = _drafted_number(state, "Max elevation (deg)", f"{ns}_sec_emax", 90.0).classes("col")
             sec_row.bind_visibility_from(sec_on, "value")
+            sec_free = ui.checkbox("Free pointing anywhere in the sector (legacy, unphysical worst case)",
+                                   value=bool(_draft(state, f"{ns}_sector_free", SECTOR_DRAFT_DEFAULTS["gw_Gt_sector_free"])),
+                                   on_change=lambda e: state.put_draft(f"{ns}_sector_free", bool(e.value)))
+            sec_free.bind_visibility_from(sec_on, "value")
+            ui.label("Legacy option: the dish may point at ANY direction in the sector, so Gt = Gmax over the "
+                     "whole sector. A geostationary earth station cannot do this; it is not an ITU / GIBC "
+                     "method and is kept only as an explicit worst case.").classes("text-caption text-warning") \
+                .bind_visibility_from(sec_free, "value")
             if _s5.azm_fr is not None and _s5.azm_to is not None:
                 ui.label(f"Imported ITU sector: {_s5.azm_fr:.1f}° → {_s5.azm_to:.1f}° "
                          "(used as the default above; edit if needed).").classes("text-caption text-grey-7")
@@ -836,7 +969,8 @@ def open_gain_calculator(state: AppState, ns: str,
             sector = None
             if sec_on is not None and sec_on.value:
                 sector = {"fr": _f(sec_fr.value) % 360.0, "to": _f(sec_to.value) % 360.0,
-                          "el_min": _f(sec_emin.value, 0.0), "el_max": _f(sec_emax.value, 90.0)}
+                          "el_min": _f(sec_emin.value, 0.0), "el_max": _f(sec_emax.value, 90.0),
+                          "free_pointing": bool(sec_free.value)}
                 if sector["el_min"] > sector["el_max"]:
                     ui.notify("Sector: min elevation must not exceed max elevation.", type="negative")
                     return
@@ -855,7 +989,11 @@ def open_gain_calculator(state: AppState, ns: str,
                 _gmax = _f(gmax_in.value) if _f(gmax_in.value) > 0 else calculations.gmax_from_d_over_lambda(_dl)
                 s1.gain_set(ns, "gmax_used", _gmax)
                 s1.gain_set(ns, "gain", _gmax)          # Step 1 shows Gmax; Step 5 recomputes Gt per azimuth
-                s1.gain_set(ns, "gain_branch", "operating sector: Gt = Gmax inside the sector")
+                s1.gain_set(ns, "gain_manual", False)
+                s1.gain_set(ns, "gain_branch",
+                            "operating sector, free pointing (legacy): Gt = Gmax inside the sector"
+                            if sector["free_pointing"] else
+                            "operating sector what-if (GSO arc): Step 1 shows Gmax, Gt(α) per azimuth in Step 5")
             gain = s1.gain_get(ns, "gain")
             if gain is None:
                 ui.notify("Calculate G(φ) first.", type="negative")
@@ -874,9 +1012,13 @@ def open_gain_calculator(state: AppState, ns: str,
                 # Only known when the user gave both directly; Step 8's diameter slider uses them.
                 "wavelength": lam if lam > 0 else None,
                 "diameter": diam if diam > 0 else None,
-            }
+                "pattern": calculations.PATTERN_S580,            }
             if sector is not None:
                 geometry["sector"] = sector
+            elif s1.gain_get(ns, "gain_manual"):
+                # The user overwrote G(φ): that single value is Gt (like a manual Gt), so Step 5 must
+                # not recompute Gt per azimuth from the geometry and silently drop the override.
+                geometry["manual_gain"] = True
             # Gt only: commit the coordinates the downstream steps read (the editable defaults
             # already live in the shared drafts). The Gr calculator describes the victim
             # station, so it must not overwrite the interferer's coordinates.
@@ -931,15 +1073,30 @@ def step1_form(state: AppState) -> None:
         ui.button("Use this value as Gt", on_click=use_manual).props("unelevated no-caps color=primary")
     else:
         def accept(gain: float, geometry: Dict[str, Any]) -> None:
+            if geometry.get("manual_gain"):
+                wr.gt = gain
+                wr.gt_source = "(G(φ) edited manually in the Gt calculator; one Gt for every azimuth)"
+                wr.gt_geometry = None       # no geometry behind an edited value, as for a manual Gt
+                ui.notify(f"Gt = {gain:.4f} dBi saved (G(φ) edited manually).", type="positive")
+                step1_form.refresh()
+                return
             wr.gt = gain
             wr.gt_source = "(calculated via Eq. 84-97, Step 1)"
             wr.gt_geometry = geometry
             if geometry.get("sector"):
                 sc = geometry["sector"]
-                wr.gt_source = (f"(operating sector {sc['fr']:.1f}°→{sc['to']:.1f}°, Gmax inside; "
-                                "Gt(α) per azimuth in Step 5)")
-                ui.notify(f"Operating sector saved: Gmax = {gain:.2f} dBi inside {sc['fr']:.1f}°→{sc['to']:.1f}°, "
-                          "Eq. 97 outside.", type="positive")
+                if sc.get("free_pointing"):
+                    wr.gt_source = (f"(LEGACY free pointing in sector {sc['fr']:.1f}°→{sc['to']:.1f}°: Gmax over "
+                                    "the whole sector, unphysical; not comparable with GIBC / not for filing)")
+                    ui.notify(f"Legacy free-pointing sector saved: Gt = Gmax = {gain:.2f} dBi over "
+                              f"{sc['fr']:.1f}°→{sc['to']:.1f}°. Unphysical worst case, not an ITU/GIBC method.",
+                              type="warning", multi_line=True)
+                else:
+                    wr.gt_source = (f"(what-if: dish pointing along the GSO arc inside sector "
+                                    f"{sc['fr']:.1f}°→{sc['to']:.1f}°; Gt(α) per azimuth in Step 5; "
+                                    "not comparable with GIBC / not for filing)")
+                    ui.notify(f"Operating-sector what-if saved ({sc['fr']:.1f}°→{sc['to']:.1f}°, GSO arc only). "
+                              "Not the filed pointing: not comparable with GIBC.", type="warning", multi_line=True)
             else:
                 ui.notify(f"Gt = {gain:.4f} dBi saved (calculated via Eq. 84-97).", type="positive")
             step1_form.refresh()
@@ -977,7 +1134,7 @@ def step2_form(state: AppState) -> None:
 
     ui.radio(PT_OPTIONS, value=option, on_change=_set_option).props("inline")
 
-    result_field: Optional[ui.input] = None
+    result_field: Optional[ui.number] = None
     if option == "watts":
         watts_in = _drafted_number(state, "Maximum aggregate power (W)", "ptd_watts", fmt="%.6f", min=0.0) \
             .classes("w-full").tooltip("Pt = 10·log₁₀(Watts)")
@@ -994,7 +1151,9 @@ def step2_form(state: AppState) -> None:
             state, "Pt (dBW)", "s2_manual", wr.pt if wr.pt is not None else 0.0).classes("w-full")
 
     if option in ("watts", "eirp"):
-        result_field = _readonly_field("Pt =", _fmt(wr.ptd_result, "dBW"))
+        # Editable: shows the calculated Pt, the user may overwrite it; "Use this value" saves it.
+        result_field = _result_number("Pt (dBW) — calculated, editable", wr.ptd_result, "dBW",
+                                      on_edit=lambda v: setattr(wr, "ptd_result", v))
 
         def calc_pt() -> None:
             if option == "watts":
@@ -1007,7 +1166,7 @@ def step2_form(state: AppState) -> None:
                 eirp, gain = _f(eirp_in.value), _f(gain_in.value)
                 pt_calc, how = eirp - gain, f"EIRP − G = {eirp:g} − {gain:g} dBW"
             wr.ptd_result = pt_calc
-            result_field.set_value(_fmt(pt_calc, "dBW"))
+            result_field.set_silent(pt_calc)
             ui.notify(f"Pt = {pt_calc:.4f} dBW ({how}).", type="positive")
 
         ui.button("Calculate Pt", on_click=calc_pt).props("outline no-caps")
@@ -1020,7 +1179,7 @@ def step2_form(state: AppState) -> None:
             wr.pt, wr.pt_source = float(dbw_in.value), "(entered manually)"
         else:
             if wr.ptd_result is None:
-                ui.notify("Click “Calculate Pt” first.", type="negative")
+                ui.notify("Click “Calculate Pt” first (or type a value in the Pt box).", type="negative")
                 return
             wr.pt, wr.pt_source = wr.ptd_result, "(calculated, Step 2)"
         ui.notify(f"Pt = {wr.pt:.4f} dBW saved.", type="positive")
